@@ -1,0 +1,23 @@
+/// `musicxml`: pure-Blood codec for the **W3C MusicXML 4.0** (`score-partwise` &
+/// `score-timewise`) musical notation standard over `[u8]` and `str`.
+///
+/// Implements the complete core MusicXML data model (`ScorePartwise`, `ScoreTimewise`,
+/// `Part`, `Measure`, `MeasureAttributes`, `KeySignature`, `TimeSignature`, `Clef`,
+/// `Pitch` with `to_midi_note()`, `Note`, `NoteType`, `Accidental`, `StemDirection`,
+/// `Backup`, `Forward`, `Direction` with `Metronome`/`DynamicMark`/words, `Barline`,
+/// `Harmony`, `Identification`, `ScorePart`), defensive resource limits (`MusicXmlLimits`),
+/// a specialized DOM-less SIMD XML scanner built on `std.bytes.find_byte` and
+/// `std.bytes.find_byte2`, a strictly zero-allocation pull-based streaming scanner
+/// (`MusicXmlStream`, `scan_score_summary`, `fold_score_stream` proven under
+/// `@budget(max_heap_allocs: 0)`), score transforms (`partwise_to_timewise`,
+/// `timewise_to_partwise`, `transpose_semitones`), and a canonical MusicXML 4.0 writer
+/// (`MusicXmlWriter`, `to_xml`, `to_xml_pretty`) with full round-trip fidelity.
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies — compatible
+/// with native LLVM targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "musicxml"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

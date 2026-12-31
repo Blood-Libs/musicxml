@@ -1,0 +1,1291 @@
+/// Strictly zero-allocation pull-based streaming scanner (`MusicXmlStream`) over `[u8]`
+/// with cache-line-compact `@derive(Copy)` views (`NoteView`, `ScorePartView`) and events
+/// (`MusicXmlEvent`), functional fold (`fold_score_stream`), and summary scanner
+/// (`scan_score_summary`) — all proven under `@budget(max_heap_allocs: 0)`.
+namespace musicxml
+
+// ---------------------------------------------------------------------------
+// 1. Compact Zero-Copy Stack Views & Events (@derive(Copy), <= 56 bytes)
+// ---------------------------------------------------------------------------
+
+/// Compact zero-copy stack view of a `<score-part>` entry inside `<part-list>` (48 bytes).
+@derive(Copy)
+pub struct ScorePartView {
+    pub id_start: u64
+    pub id_len: u32
+    pub name_start: u64
+    pub name_len: u32
+    pub abbr_start: u64
+    pub abbr_len: u32
+    pub has_abbr: bool
+    /// MIDI channel `1..=16`, or `0` if absent.
+    pub midi_channel: u8
+    /// MIDI program `1..=128`, or `0` if absent.
+    pub midi_program: u8
+}
+
+/// Returns the borrowed `id` byte slice from `xml`.
+pub fn ScorePartView.id_bytes(v: ScorePartView, xml: [u8]) -> [u8] {
+    xml[v.id_start..v.id_start + v.id_len.to_u64()]
+}
+
+/// Returns the borrowed `<part-name>` byte slice from `xml`.
+pub fn ScorePartView.name_bytes(v: ScorePartView, xml: [u8]) -> [u8] {
+    xml[v.name_start..v.name_start + v.name_len.to_u64()]
+}
+
+/// Returns the borrowed `<part-abbreviation>` byte slice from `xml`, if present.
+pub fn ScorePartView.abbr_bytes(v: ScorePartView, xml: [u8]) -> Option<[u8]> {
+    if v.has_abbr {
+        .Some(xml[v.abbr_start..v.abbr_start + v.abbr_len.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Returns the optional MIDI channel (`1..=16`).
+pub fn ScorePartView.channel(v: ScorePartView) -> Option<u8> {
+    if v.midi_channel == 0u8 { .None } else { .Some(v.midi_channel) }
+}
+
+/// Returns the optional MIDI program (`1..=128`).
+pub fn ScorePartView.program(v: ScorePartView) -> Option<u8> {
+    if v.midi_program == 0u8 { .None } else { .Some(v.midi_program) }
+}
+
+priv const NV_REST: u8 = 1u8
+priv const NV_CHORD: u8 = 2u8
+priv const NV_GRACE: u8 = 4u8
+priv const NV_UNPITCHED: u8 = 8u8
+priv const NV_PITCH: u8 = 16u8
+priv const NV_TIE_START: u8 = 32u8
+priv const NV_TIE_STOP: u8 = 64u8
+priv const NV_HAS_VOICE: u8 = 128u8
+
+/// Compact zero-copy stack view of a `<note>` element (48 bytes, `@derive(Copy)`).
+/// Captures pitch/rest/chord/grace/unpitched, duration, voice, note type, dots,
+/// accidental, tuplet ratio, staff, stem, ties, and first lyric syllable with 0 heap allocations.
+@derive(Copy)
+pub struct NoteView {
+    pub pitch: Pitch
+    /// Positive duration in divisions, or `0` if absent (e.g. grace note).
+    pub duration_raw: u32
+    pub voice_start: u64
+    pub voice_len: u32
+    pub lyric_start: u64
+    pub lyric_len: u32
+    pub flags: u8
+    pub has_lyric: bool
+    /// Encoded [[NoteType]] (`0` = absent, `1..=14`).
+    pub note_type_code: u8
+    pub dots: u8
+    /// Encoded [[Accidental]] (`0` = absent, `1..=15`).
+    pub accidental_code: u8
+    /// Staff number (`>= 1`), or `0` if absent.
+    pub staff_raw: u8
+    /// Encoded [[StemDirection]] (`0` = absent, `1..=4`).
+    pub stem_code: u8
+    pub actual_notes: u16
+    pub normal_notes: u16
+}
+
+/// Returns `true` if this note is a `<rest/>`.
+pub fn NoteView.is_rest(nv: NoteView) -> bool { (nv.flags & NV_REST) != 0u8 }
+
+/// Returns `true` if this note carries `<chord/>`.
+pub fn NoteView.is_chord(nv: NoteView) -> bool { (nv.flags & NV_CHORD) != 0u8 }
+
+/// Returns `true` if this note carries `<grace/>`.
+pub fn NoteView.is_grace(nv: NoteView) -> bool { (nv.flags & NV_GRACE) != 0u8 }
+
+/// Returns `true` if this note is `<unpitched/>`.
+pub fn NoteView.is_unpitched(nv: NoteView) -> bool { (nv.flags & NV_UNPITCHED) != 0u8 }
+
+/// Returns `true` if this note carries a `<pitch>`.
+pub fn NoteView.has_pitch(nv: NoteView) -> bool { (nv.flags & NV_PITCH) != 0u8 }
+
+/// Returns `true` if this note has `<tie type="start"/>`.
+pub fn NoteView.tie_start(nv: NoteView) -> bool { (nv.flags & NV_TIE_START) != 0u8 }
+
+/// Returns `true` if this note has `<tie type="stop"/>`.
+pub fn NoteView.tie_stop(nv: NoteView) -> bool { (nv.flags & NV_TIE_STOP) != 0u8 }
+
+/// Returns the optional positive `<duration>` in divisions.
+pub fn NoteView.duration(nv: NoteView) -> Option<u32> {
+    if nv.duration_raw == 0u32 { .None } else { .Some(nv.duration_raw) }
+}
+
+/// Returns the optional `<staff>` number (`>= 1`).
+pub fn NoteView.staff(nv: NoteView) -> Option<u8> {
+    if nv.staff_raw == 0u8 { .None } else { .Some(nv.staff_raw) }
+}
+
+/// Returns the borrowed `<voice>` text slice from `xml`, if present.
+pub fn NoteView.voice_bytes(nv: NoteView, xml: [u8]) -> Option<[u8]> {
+    if (nv.flags & NV_HAS_VOICE) != 0u8 {
+        .Some(xml[nv.voice_start..nv.voice_start + nv.voice_len.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Returns the borrowed `<lyric><text>` slice from `xml`, if present.
+pub fn NoteView.lyric_bytes(nv: NoteView, xml: [u8]) -> Option<[u8]> {
+    if nv.has_lyric {
+        .Some(xml[nv.lyric_start..nv.lyric_start + nv.lyric_len.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Returns the optional `<time-modification>` tuplet ratio.
+pub fn NoteView.time_modification(nv: NoteView) -> Option<TimeModification> {
+    if nv.actual_notes > 0u16 && nv.normal_notes > 0u16 {
+        .Some(TimeModification {
+            actual_notes: nv.actual_notes.to_u32(),
+            normal_notes: nv.normal_notes.to_u32(),
+        })
+    } else {
+        .None
+    }
+}
+
+/// Zero-copy streaming event emitted by [[MusicXmlStream]] (`@derive(Copy)`).
+@derive(Copy)
+pub enum MusicXmlEvent {
+    ScoreStart { version: Option<[u8]>, is_timewise: bool }
+    WorkTitle { raw: [u8] }
+    MovementTitle { raw: [u8] }
+    Creator { role: Option<[u8]>, raw: [u8] }
+    Rights { raw: [u8] }
+    Software { raw: [u8] }
+    EncodingDate { year: u16, month: u8, day: u8, raw: [u8] }
+    ScorePart(ScorePartView)
+    PartStart { id: [u8] }
+    MeasureStart { number: [u8], width: Option<[u8]> }
+    AttributesStart
+    Divisions { value: u32 }
+    Key(KeySignature)
+    Time { beats: [u8], beat_type: [u8] }
+    Staves { count: u32 }
+    Clef(Clef)
+    AttributesEnd
+    Note(NoteView)
+    Backup { duration: u32 }
+    Forward { duration: u32, voice: Option<[u8]>, staff: u8 }
+    DirectionStart
+    DirectionStaff { staff: u8 }
+    Metronome { beat_unit: NoteType, dots: u8, per_minute: [u8] }
+    Dynamic(DynamicMark)
+    Words { raw: [u8] }
+    DirectionEnd
+    Barline(Barline)
+    Harmony(Harmony)
+    MeasureEnd
+    PartEnd
+    ScoreEnd
+}
+
+// ---------------------------------------------------------------------------
+// 2. Tight Zero-Allocation Sub-Element Scanners
+// ---------------------------------------------------------------------------
+
+priv fn scan_stream_pitch(
+    xml: [u8],
+    pos0: u64,
+    end: u64,
+    limits: MusicXmlLimits,
+) -> (Pitch, u64) fails { MusicXmlError } {
+    let p: u64 = pos0
+    let step_opt: Option<Step> = .None
+    let alter: i32 = 0i32
+    let octave_opt: Option<u8> = .None
+    loop {
+        let lt: u64 = next_xml_tag_pos(xml, p, end, limits)?
+        if lt >= end { fail .XmlUnexpectedEof }
+        if xml[lt + 1u64] == '/' {
+            let (cn, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(cn, "pitch") { fail .XmlTagMismatch { offset: lt } }
+            let .Some(step) = step_opt else { fail .MissingRequiredElement { elem: "step", offset: pos0 } }
+            let .Some(octave) = octave_opt else { fail .MissingRequiredElement { elem: "octave", offset: pos0 } }
+            return (Pitch { step, alter, octave }, after)
+        }
+        let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        let nm: [u8] = hdr.name
+        let nlen: u64 = nm.len()
+        if hdr.self_closing {
+            p = hdr.next_pos
+        } else if nlen == 4u64 && std.bytes.eq(nm, "step") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            let .Some(st) = Step.from_bytes(trim_xml_bytes(xml[cs..ce])) else {
+                fail .InvalidMusicalValue { field: "step", offset: cs }
+            }
+            step_opt = .Some(st)
+            p = after
+        } else if nlen == 6u64 && std.bytes.eq(nm, "octave") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            octave_opt = .Some(parse_octave_bytes(xml[cs..ce], cs)?)
+            p = after
+        } else if nlen == 5u64 && std.bytes.eq(nm, "alter") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            alter = parse_alter_tenths_bytes(xml[cs..ce], cs)?
+            p = after
+        } else {
+            p = skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)?
+        }
+    }
+}
+
+priv fn trim_span(xml: [u8], s0: u64, e0: u64) -> (u64, u32) {
+    let s: u64 = s0
+    let e: u64 = e0
+    while s < e && (xml[s] == ' ' || xml[s] == '\t' || xml[s] == '\n' || xml[s] == '\r') {
+        s += 1u64
+    }
+    while e > s && (xml[e - 1u64] == ' ' || xml[e - 1u64] == '\t' || xml[e - 1u64] == '\n' || xml[e - 1u64] == '\r') {
+        e -= 1u64
+    }
+    (s, (e - s).to_u32())
+}
+
+priv fn empty_note_view() -> NoteView {
+    NoteView {
+        pitch: Pitch { step: .C, alter: 0i32, octave: 4u8 },
+        duration_raw: 0u32,
+        voice_start: 0u64,
+        voice_len: 0u32,
+        lyric_start: 0u64,
+        lyric_len: 0u32,
+        flags: 0u8,
+        has_lyric: false,
+        note_type_code: 0u8,
+        dots: 0u8,
+        accidental_code: 0u8,
+        staff_raw: 0u8,
+        stem_code: 0u8,
+        actual_notes: 0u16,
+        normal_notes: 0u16,
+    }
+}
+
+priv fn scan_stream_note(
+    xml: [u8],
+    pos0: u64,
+    end: u64,
+    limits: MusicXmlLimits,
+) -> (NoteView, u64) fails { MusicXmlError } {
+    let nv: NoteView = empty_note_view()
+    let p: u64 = pos0
+    loop {
+        let lt: u64 = next_xml_tag_pos(xml, p, end, limits)?
+        if lt >= end { fail .XmlUnexpectedEof }
+        if xml[lt + 1u64] == '/' {
+            let (cn, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(cn, "note") { fail .XmlTagMismatch { offset: lt } }
+            return (nv, after)
+        }
+        let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        let nm: [u8] = hdr.name
+        let nlen: u64 = nm.len()
+        if nlen == 5u64 {
+            let b0: u8 = nm[0u64]
+            if b0 == 'p' && std.bytes.eq(nm, "pitch") {
+                if hdr.self_closing { fail .MissingRequiredElement { elem: "step", offset: lt } }
+                let (pi, after) = scan_stream_pitch(xml, hdr.next_pos, end, limits)?
+                nv.flags = nv.flags | NV_PITCH
+                nv.pitch = pi
+                p = after
+            } else if b0 == 'v' && std.bytes.eq(nm, "voice") {
+                nv.flags = nv.flags | NV_HAS_VOICE
+                if hdr.self_closing {
+                    nv.voice_start = lt
+                    nv.voice_len = 0u32
+                    p = hdr.next_pos
+                } else {
+                    let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+                    let (ts, tl) = trim_span(xml, cs, ce)
+                    nv.voice_start = ts
+                    nv.voice_len = tl
+                    p = after
+                }
+            } else if b0 == 's' && std.bytes.eq(nm, "staff") {
+                if hdr.self_closing { fail .InvalidMusicalValue { field: "staff", offset: lt } }
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+                nv.staff_raw = parse_positive_u32_bytes(xml[cs..ce], "staff", cs)?.to_u8()
+                p = after
+            } else if b0 == 'c' && std.bytes.eq(nm, "chord") {
+                nv.flags = nv.flags | NV_CHORD
+                p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+            } else if b0 == 'g' && std.bytes.eq(nm, "grace") {
+                nv.flags = nv.flags | NV_GRACE
+                p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+            } else if b0 == 'l' && std.bytes.eq(nm, "lyric") && !hdr.self_closing {
+                let lp: u64 = hdr.next_pos
+                loop {
+                    let llt: u64 = next_xml_tag_pos(xml, lp, end, limits)?
+                    if llt >= end { fail .XmlUnexpectedEof }
+                    if xml[llt + 1u64] == '/' {
+                        let (lcn, lafter) = scan_close_tag(xml, llt, end)?
+                        if !std.bytes.eq(lcn, "lyric") { fail .XmlTagMismatch { offset: llt } }
+                        p = lafter
+                        break
+                    }
+                    let lhdr: XmlTagHeader = scan_open_tag(xml, llt, end)?
+                    if !lhdr.self_closing && lhdr.name.len() == 4u64 && std.bytes.eq(lhdr.name, "text") {
+                        let (cs, ce, lafter) = scan_leaf_element_span(xml, lhdr.next_pos, end, lhdr.name, limits)?
+                        if !nv.has_lyric {
+                            let (ts, tl) = trim_span(xml, cs, ce)
+                            nv.lyric_start = ts
+                            nv.lyric_len = tl
+                            nv.has_lyric = true
+                        }
+                        lp = lafter
+                    } else {
+                        lp = if lhdr.self_closing { lhdr.next_pos } else { skip_xml_element(xml, lhdr.next_pos, end, 5u64, limits)? }
+                    }
+                }
+            } else {
+                p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+            }
+        } else if nlen == 8u64 && std.bytes.eq(nm, "duration") {
+            if hdr.self_closing { fail .InvalidMusicalValue { field: "duration", offset: lt } }
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            nv.duration_raw = parse_positive_u32_bytes(xml[cs..ce], "duration", cs)?
+            p = after
+        } else if nlen == 4u64 {
+            let b0: u8 = nm[0u64]
+            if b0 == 't' && std.bytes.eq(nm, "type") {
+                if hdr.self_closing { fail .InvalidMusicalValue { field: "type", offset: lt } }
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+                let .Some(nt) = NoteType.from_bytes(trim_xml_bytes(xml[cs..ce])) else {
+                    fail .InvalidMusicalValue { field: "type", offset: cs }
+                }
+                nv.note_type_code = nt.to_code()
+                p = after
+            } else if b0 == 's' && std.bytes.eq(nm, "stem") {
+                if hdr.self_closing { fail .InvalidMusicalValue { field: "stem", offset: lt } }
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+                let .Some(sd) = StemDirection.from_bytes(trim_xml_bytes(xml[cs..ce])) else {
+                    fail .InvalidMusicalValue { field: "stem", offset: cs }
+                }
+                nv.stem_code = sd.to_code()
+                p = after
+            } else if b0 == 'r' && std.bytes.eq(nm, "rest") {
+                nv.flags = nv.flags | NV_REST
+                p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+            } else {
+                p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+            }
+        } else if nlen == 3u64 {
+            let b0: u8 = nm[0u64]
+            if b0 == 'd' && std.bytes.eq(nm, "dot") {
+                if nv.dots < 255u8 { nv.dots += 1u8 }
+                p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+            } else if b0 == 't' && std.bytes.eq(nm, "tie") {
+                let .Some(tv) = find_xml_attr(xml, hdr.attrs_start, hdr.attrs_end, "type", limits)? else {
+                    fail .MissingRequiredAttribute { attr: "type", offset: lt }
+                }
+                if std.bytes.eq(tv, "start") {
+                    nv.flags = nv.flags | NV_TIE_START
+                } else if std.bytes.eq(tv, "stop") {
+                    nv.flags = nv.flags | NV_TIE_STOP
+                } else {
+                    fail .InvalidMusicalValue { field: "tie.type", offset: hdr.attrs_start }
+                }
+                p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+            } else {
+                p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+            }
+        } else if nlen == 10u64 && std.bytes.eq(nm, "accidental") {
+            if hdr.self_closing { fail .InvalidMusicalValue { field: "accidental", offset: lt } }
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            let .Some(acc) = Accidental.from_bytes(trim_xml_bytes(xml[cs..ce])) else {
+                fail .InvalidMusicalValue { field: "accidental", offset: cs }
+            }
+            nv.accidental_code = acc.to_code()
+            p = after
+        } else if nlen == 9u64 && std.bytes.eq(nm, "unpitched") {
+            nv.flags = nv.flags | NV_UNPITCHED
+            p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+        } else if nlen == 17u64 && std.bytes.eq(nm, "time-modification") && !hdr.self_closing {
+            let (tm, after) = parse_dom_time_modification(xml, hdr.next_pos, end, limits)?
+            nv.actual_notes = tm.actual_notes.to_u16()
+            nv.normal_notes = tm.normal_notes.to_u16()
+            p = after
+        } else {
+            p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)? }
+        }
+    }
+}
+
+priv fn scan_stream_forward(
+    xml: [u8],
+    pos0: u64,
+    end: u64,
+    limits: MusicXmlLimits,
+) -> (u32, Option<[u8]>, u8, u64) fails { MusicXmlError } {
+    let dur_opt: Option<u32> = .None
+    let voice_opt: Option<[u8]> = .None
+    let staff: u8 = 0u8
+    let p: u64 = pos0
+    loop {
+        let lt: u64 = next_xml_tag_pos(xml, p, end, limits)?
+        if lt >= end { fail .XmlUnexpectedEof }
+        if xml[lt + 1u64] == '/' {
+            let (cn, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(cn, "forward") { fail .XmlTagMismatch { offset: lt } }
+            let .Some(d) = dur_opt else { fail .MissingRequiredElement { elem: "duration", offset: pos0 } }
+            return (d, voice_opt, staff, after)
+        }
+        let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        let nm: [u8] = hdr.name
+        if hdr.self_closing {
+            p = hdr.next_pos
+        } else if nm.len() == 8u64 && std.bytes.eq(nm, "duration") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            dur_opt = .Some(parse_positive_u32_bytes(xml[cs..ce], "duration", cs)?)
+            p = after
+        } else if nm.len() == 5u64 && std.bytes.eq(nm, "voice") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            voice_opt = .Some(trim_xml_bytes(xml[cs..ce]))
+            p = after
+        } else if nm.len() == 5u64 && std.bytes.eq(nm, "staff") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            staff = parse_positive_u32_bytes(xml[cs..ce], "staff", cs)?.to_u8()
+            p = after
+        } else {
+            p = skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)?
+        }
+    }
+}
+
+priv fn find_attr_span(
+    xml: [u8],
+    attrs_start: u64,
+    attrs_end: u64,
+    target_name: [u8],
+    limits: MusicXmlLimits,
+) -> Option<(u64, u32)> fails { MusicXmlError } {
+    let p: u64 = attrs_start
+    let count: u64 = 0u64
+    loop {
+        let .Some(a) = next_xml_attr(xml, p, attrs_end)? else { break }
+        count += 1u64
+        if count > limits.max_attrs_per_tag {
+            fail .LimitExceeded { kind: "attrs_per_tag", actual: count, limit: limits.max_attrs_per_tag }
+        }
+        p = a.next_pos
+        if std.bytes.eq(a.name, target_name) {
+            return .Some((a.value_offset, a.value.len().to_u32()))
+        }
+    }
+    .None
+}
+
+priv fn scan_stream_score_part(
+    xml: [u8],
+    hdr_in: XmlTagHeader,
+    end: u64,
+    limits: MusicXmlLimits,
+) -> (ScorePartView, u64) fails { MusicXmlError } {
+    let .Some((id_s, id_l)) = find_attr_span(xml, hdr_in.attrs_start, hdr_in.attrs_end, "id", limits)? else {
+        fail .MissingRequiredAttribute { attr: "id", offset: hdr_in.attrs_start }
+    }
+    let spv: ScorePartView = ScorePartView {
+        id_start: id_s,
+        id_len: id_l,
+        name_start: hdr_in.next_pos,
+        name_len: 0u32,
+        abbr_start: hdr_in.next_pos,
+        abbr_len: 0u32,
+        has_abbr: false,
+        midi_channel: 0u8,
+        midi_program: 0u8,
+    }
+    let saw_name: bool = false
+    let p: u64 = hdr_in.next_pos
+    loop {
+        let lt: u64 = next_xml_tag_pos(xml, p, end, limits)?
+        if lt >= end { fail .XmlUnexpectedEof }
+        if xml[lt + 1u64] == '/' {
+            let (cn, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(cn, "score-part") { fail .XmlTagMismatch { offset: lt } }
+            if !saw_name { fail .MissingRequiredElement { elem: "part-name", offset: hdr_in.next_pos } }
+            return (spv, after)
+        }
+        let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        let nm: [u8] = hdr.name
+        if hdr.self_closing {
+            if std.bytes.eq(nm, "part-name") { saw_name = true }
+            p = hdr.next_pos
+        } else if std.bytes.eq(nm, "part-name") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            let (ts, tl) = trim_span(xml, cs, ce)
+            spv.name_start = ts
+            spv.name_len = tl
+            saw_name = true
+            p = after
+        } else if std.bytes.eq(nm, "part-abbreviation") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            let (ts, tl) = trim_span(xml, cs, ce)
+            spv.abbr_start = ts
+            spv.abbr_len = tl
+            spv.has_abbr = true
+            p = after
+        } else if std.bytes.eq(nm, "midi-instrument") {
+            let mp: u64 = hdr.next_pos
+            loop {
+                let mlt: u64 = next_xml_tag_pos(xml, mp, end, limits)?
+                if mlt >= end { fail .XmlUnexpectedEof }
+                if xml[mlt + 1u64] == '/' {
+                    let (mcn, mafter) = scan_close_tag(xml, mlt, end)?
+                    if !std.bytes.eq(mcn, "midi-instrument") { fail .XmlTagMismatch { offset: mlt } }
+                    p = mafter
+                    break
+                }
+                let mhdr: XmlTagHeader = scan_open_tag(xml, mlt, end)?
+                if mhdr.self_closing {
+                    mp = mhdr.next_pos
+                } else if std.bytes.eq(mhdr.name, "midi-channel") {
+                    let (cs, ce, mafter) = scan_leaf_element_span(xml, mhdr.next_pos, end, mhdr.name, limits)?
+                    let ch: u8 = parse_midi16_bytes(xml[cs..ce], cs)?
+                    if spv.midi_channel == 0u8 { spv.midi_channel = ch }
+                    mp = mafter
+                } else if std.bytes.eq(mhdr.name, "midi-program") {
+                    let (cs, ce, mafter) = scan_leaf_element_span(xml, mhdr.next_pos, end, mhdr.name, limits)?
+                    let pr: u8 = parse_midi128_bytes(xml[cs..ce], cs)?
+                    if spv.midi_program == 0u8 { spv.midi_program = pr }
+                    mp = mafter
+                } else {
+                    mp = skip_xml_element(xml, mhdr.next_pos, end, 5u64, limits)?
+                }
+            }
+        } else {
+            p = skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)?
+        }
+    }
+}
+
+priv fn scan_stream_metronome(
+    xml: [u8],
+    pos0: u64,
+    end: u64,
+    limits: MusicXmlLimits,
+) -> (Option<(NoteType, u8, [u8])>, u64) fails { MusicXmlError } {
+    let unit_opt: Option<NoteType> = .None
+    let dots: u8 = 0u8
+    let bpm_opt: Option<[u8]> = .None
+    let p: u64 = pos0
+    loop {
+        let lt: u64 = next_xml_tag_pos(xml, p, end, limits)?
+        if lt >= end { fail .XmlUnexpectedEof }
+        if xml[lt + 1u64] == '/' {
+            let (cn, after) = scan_close_tag(xml, lt, end)?
+            if !std.bytes.eq(cn, "metronome") { fail .XmlTagMismatch { offset: lt } }
+            let res: Option<(NoteType, u8, [u8])> = match (unit_opt, bpm_opt) {
+                (.Some(u), .Some(pm)) => .Some((u, dots, pm)),
+                _ => .None,
+            }
+            return (res, after)
+        }
+        let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        let nm: [u8] = hdr.name
+        if nm.len() == 13u64 && std.bytes.eq(nm, "beat-unit-dot") {
+            if bpm_opt.is_none() && dots < 255u8 { dots += 1u8 }
+            p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 6u64, limits)? }
+        } else if !hdr.self_closing && nm.len() == 9u64 && std.bytes.eq(nm, "beat-unit") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            if unit_opt.is_none() {
+                let .Some(nt) = NoteType.from_bytes(trim_xml_bytes(xml[cs..ce])) else {
+                    fail .InvalidMusicalValue { field: "beat-unit", offset: cs }
+                }
+                unit_opt = .Some(nt)
+            }
+            p = after
+        } else if !hdr.self_closing && nm.len() == 10u64 && std.bytes.eq(nm, "per-minute") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            bpm_opt = .Some(trim_xml_bytes(xml[cs..ce]))
+            p = after
+        } else {
+            p = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 6u64, limits)? }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. MusicXmlStream Pull Parser (@budget(max_heap_allocs: 0) Safe)
+// ---------------------------------------------------------------------------
+
+priv const ST_INIT: u8 = 0u8
+priv const ST_IN_SCORE: u8 = 1u8
+priv const ST_IN_WORK: u8 = 2u8
+priv const ST_IN_IDENT: u8 = 3u8
+priv const ST_IN_ENCODING: u8 = 4u8
+priv const ST_IN_PART_LIST: u8 = 5u8
+priv const ST_IN_PART: u8 = 6u8
+priv const ST_IN_MEASURE: u8 = 7u8
+priv const ST_IN_TW_MEASURE: u8 = 8u8
+priv const ST_IN_TW_PART: u8 = 9u8
+priv const ST_IN_ATTRS: u8 = 10u8
+priv const ST_IN_TIME: u8 = 11u8
+priv const ST_IN_DIR: u8 = 12u8
+priv const ST_IN_DIR_TYPE: u8 = 13u8
+priv const ST_IN_DYNAMICS: u8 = 14u8
+priv const ST_DONE: u8 = 15u8
+
+/// Strictly zero-allocation pull-based streaming parser over a MusicXML `[u8]` slice.
+/// Supports both `<score-partwise>` and `<score-timewise>` with arbitrary counts of
+/// parts, measures, keys, times, clefs, dynamics, words, and notes using 0 heap allocations.
+pub struct MusicXmlStream {
+    priv xml: [u8]
+    priv pos: u64
+    priv end: u64
+    priv limits: MusicXmlLimits
+    priv state: u8
+    priv return_measure_state: u8
+    priv is_timewise: bool
+    priv seen_part_list: bool
+    priv pending_measure_end: bool
+    priv pending_part_end: bool
+    priv pending_attrs_end: bool
+    priv pending_dir_end: bool
+    priv has_pending_beats: bool
+    priv pending_beats_start: u64
+    priv pending_beats_len: u32
+    priv total_parts: u64
+    priv total_measures: u64
+    priv total_notes: u64
+}
+
+/// Constructs a zero-allocation [[MusicXmlStream]] over `xml` with `limits`.
+/// Validates `max_input_bytes` and UTF-8 immediately with zero heap allocations.
+pub fn MusicXmlStream.new(xml: [u8], limits: MusicXmlLimits) -> MusicXmlStream fails { MusicXmlError } {
+    let end: u64 = xml.len()
+    if end > limits.max_input_bytes {
+        fail .LimitExceeded { kind: "input_bytes", actual: end, limit: limits.max_input_bytes }
+    }
+    if !std.bytes.is_valid_utf8(xml) {
+        fail .InvalidUtf8
+    }
+    MusicXmlStream {
+        xml,
+        pos: xml_strip_bom(xml),
+        end,
+        limits,
+        state: ST_INIT,
+        return_measure_state: ST_IN_MEASURE,
+        is_timewise: false,
+        seen_part_list: false,
+        pending_measure_end: false,
+        pending_part_end: false,
+        pending_attrs_end: false,
+        pending_dir_end: false,
+        has_pending_beats: false,
+        pending_beats_start: 0u64,
+        pending_beats_len: 0u32,
+        total_parts: 0u64,
+        total_measures: 0u64,
+        total_notes: 0u64,
+    }
+}
+
+/// Returns the total number of `<note>` elements scanned so far.
+pub fn MusicXmlStream.total_notes(s: MusicXmlStream) -> u64 {
+    s.total_notes
+}
+
+/// Advances the stream and returns the next [[MusicXmlEvent]], or `.None` when finished.
+/// Strictly zero heap allocations (`@budget(max_heap_allocs: 0)` safe).
+pub fn MusicXmlStream.next(mut s: MusicXmlStream) -> Option<MusicXmlEvent> fails { MusicXmlError } {
+    let xml: [u8] = s.xml
+    let end: u64 = s.end
+    let limits: MusicXmlLimits = s.limits
+
+    if s.pending_attrs_end {
+        s.pending_attrs_end = false
+        return .Some(.AttributesEnd)
+    }
+    if s.pending_dir_end {
+        s.pending_dir_end = false
+        return .Some(.DirectionEnd)
+    }
+    if s.pending_measure_end {
+        s.pending_measure_end = false
+        return .Some(.MeasureEnd)
+    }
+    if s.pending_part_end {
+        s.pending_part_end = false
+        return .Some(.PartEnd)
+    }
+
+    loop {
+        if s.state == ST_DONE {
+            return .None
+        }
+
+        if s.state == ST_IN_MEASURE || s.state == ST_IN_TW_PART {
+            let close_expected: [u8] = if s.state == ST_IN_MEASURE { "measure" } else { "part" }
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, close_expected) { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                if s.state == ST_IN_MEASURE {
+                    s.state = ST_IN_PART
+                    return .Some(.MeasureEnd)
+                } else {
+                    s.state = ST_IN_TW_MEASURE
+                    return .Some(.PartEnd)
+                }
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            let nm: [u8] = hdr.name
+            let nlen: u64 = nm.len()
+            if nlen == 4u64 && std.bytes.eq(nm, "note") {
+                s.total_notes += 1u64
+                if s.total_notes > limits.max_notes {
+                    fail .LimitExceeded { kind: "notes", actual: s.total_notes, limit: limits.max_notes }
+                }
+                if hdr.self_closing {
+                    s.pos = hdr.next_pos
+                    return .Some(.Note(empty_note_view()))
+                }
+                let (nv, after) = scan_stream_note(xml, hdr.next_pos, end, limits)?
+                s.pos = after
+                return .Some(.Note(nv))
+            } else if nlen == 10u64 && std.bytes.eq(nm, "attributes") {
+                s.return_measure_state = s.state
+                s.pos = hdr.next_pos
+                if hdr.self_closing {
+                    s.pending_attrs_end = true
+                } else {
+                    s.state = ST_IN_ATTRS
+                }
+                return .Some(.AttributesStart)
+            } else if nlen == 6u64 && std.bytes.eq(nm, "backup") {
+                if hdr.self_closing { fail .MissingRequiredElement { elem: "duration", offset: lt } }
+                let (bk, after) = parse_dom_backup(xml, hdr.next_pos, end, limits)?
+                s.pos = after
+                return .Some(.Backup { duration: bk.duration })
+            } else if nlen == 7u64 && std.bytes.eq(nm, "forward") {
+                if hdr.self_closing { fail .MissingRequiredElement { elem: "duration", offset: lt } }
+                let (dur, vc, stf, after) = scan_stream_forward(xml, hdr.next_pos, end, limits)?
+                s.pos = after
+                return .Some(.Forward { duration: dur, voice: vc, staff: stf })
+            } else if nlen == 9u64 && std.bytes.eq(nm, "direction") {
+                s.return_measure_state = s.state
+                s.pos = hdr.next_pos
+                if hdr.self_closing {
+                    s.pending_dir_end = true
+                } else {
+                    s.state = ST_IN_DIR
+                }
+                return .Some(.DirectionStart)
+            } else if nlen == 7u64 && std.bytes.eq(nm, "barline") {
+                let (bl, after) = parse_dom_barline(xml, hdr, end, limits)?
+                s.pos = after
+                return .Some(.Barline(bl))
+            } else if nlen == 7u64 && std.bytes.eq(nm, "harmony") {
+                if hdr.self_closing {
+                    s.pos = hdr.next_pos
+                } else {
+                    let (ho, after) = parse_dom_harmony(xml, hdr.next_pos, end, limits)?
+                    s.pos = after
+                    match ho {
+                        .Some(hm) => return .Some(.Harmony(hm)),
+                        .None => {}
+                    }
+                }
+            } else {
+                s.pos = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 3u64, limits)? }
+            }
+            continue
+        }
+
+        if s.state == ST_IN_ATTRS {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "attributes") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = s.return_measure_state
+                return .Some(.AttributesEnd)
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            let nm: [u8] = hdr.name
+            let nlen: u64 = nm.len()
+            if hdr.self_closing {
+                s.pos = hdr.next_pos
+            } else if nlen == 9u64 && std.bytes.eq(nm, "divisions") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+                let d: u32 = parse_positive_u32_bytes(xml[cs..ce], "divisions", cs)?
+                s.pos = after
+                return .Some(.Divisions { value: d })
+            } else if nlen == 3u64 && std.bytes.eq(nm, "key") {
+                let (ks_opt, after) = parse_dom_key(xml, hdr.next_pos, end, limits)?
+                s.pos = after
+                match ks_opt {
+                    .Some(ks) => return .Some(.Key(ks)),
+                    .None => {}
+                }
+            } else if nlen == 4u64 && std.bytes.eq(nm, "time") {
+                s.has_pending_beats = false
+                s.pos = hdr.next_pos
+                s.state = ST_IN_TIME
+            } else if nlen == 6u64 && std.bytes.eq(nm, "staves") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+                let cnt: u32 = parse_u32_bytes(xml[cs..ce], "staves", cs)?
+                s.pos = after
+                return .Some(.Staves { count: cnt })
+            } else if nlen == 4u64 && std.bytes.eq(nm, "clef") {
+                let (cl, after) = parse_dom_clef(xml, hdr, end, limits)?
+                s.pos = after
+                return .Some(.Clef(cl))
+            } else {
+                s.pos = skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)?
+            }
+            continue
+        }
+
+        if s.state == ST_IN_TIME {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "time") { fail .XmlTagMismatch { offset: lt } }
+                s.has_pending_beats = false
+                s.pos = after
+                s.state = ST_IN_ATTRS
+                continue
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            let nm: [u8] = hdr.name
+            if hdr.self_closing {
+                s.pos = hdr.next_pos
+            } else if nm.len() == 5u64 && std.bytes.eq(nm, "beats") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+                let (ts, tl) = trim_span(xml, cs, ce)
+                s.pending_beats_start = ts
+                s.pending_beats_len = tl
+                s.has_pending_beats = true
+                s.pos = after
+            } else if nm.len() == 9u64 && std.bytes.eq(nm, "beat-type") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+                if !s.has_pending_beats { fail .MissingRequiredElement { elem: "beats", offset: lt } }
+                let bs: [u8] = xml[s.pending_beats_start..s.pending_beats_start + s.pending_beats_len.to_u64()]
+                s.has_pending_beats = false
+                s.pos = after
+                return .Some(.Time { beats: bs, beat_type: trim_xml_bytes(xml[cs..ce]) })
+            } else {
+                s.pos = skip_xml_element(xml, hdr.next_pos, end, 5u64, limits)?
+            }
+            continue
+        }
+
+        if s.state == ST_IN_DIR {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "direction") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = s.return_measure_state
+                return .Some(.DirectionEnd)
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if hdr.self_closing {
+                s.pos = hdr.next_pos
+            } else if hdr.name.len() == 14u64 && std.bytes.eq(hdr.name, "direction-type") {
+                s.pos = hdr.next_pos
+                s.state = ST_IN_DIR_TYPE
+            } else if hdr.name.len() == 5u64 && std.bytes.eq(hdr.name, "staff") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, hdr.name, limits)?
+                let stf: u8 = parse_positive_u32_bytes(xml[cs..ce], "staff", cs)?.to_u8()
+                s.pos = after
+                return .Some(.DirectionStaff { staff: stf })
+            } else {
+                s.pos = skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)?
+            }
+            continue
+        }
+
+        if s.state == ST_IN_DIR_TYPE {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "direction-type") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = ST_IN_DIR
+                continue
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            let nm: [u8] = hdr.name
+            if hdr.self_closing {
+                s.pos = hdr.next_pos
+            } else if nm.len() == 8u64 && std.bytes.eq(nm, "dynamics") {
+                s.pos = hdr.next_pos
+                s.state = ST_IN_DYNAMICS
+            } else if nm.len() == 9u64 && std.bytes.eq(nm, "metronome") {
+                let (mo, after) = scan_stream_metronome(xml, hdr.next_pos, end, limits)?
+                s.pos = after
+                match mo {
+                    .Some((bu, dots, pm)) => return .Some(.Metronome { beat_unit: bu, dots, per_minute: pm }),
+                    .None => {}
+                }
+            } else if nm.len() == 5u64 && std.bytes.eq(nm, "words") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+                s.pos = after
+                return .Some(.Words { raw: trim_xml_bytes(xml[cs..ce]) })
+            } else {
+                s.pos = skip_xml_element(xml, hdr.next_pos, end, 5u64, limits)?
+            }
+            continue
+        }
+
+        if s.state == ST_IN_DYNAMICS {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "dynamics") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = ST_IN_DIR_TYPE
+                continue
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            s.pos = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 6u64, limits)? }
+            match DynamicMark.from_bytes(hdr.name) {
+                .Some(dm) => return .Some(.Dynamic(dm)),
+                .None => {}
+            }
+            continue
+        }
+
+        if s.state == ST_IN_PART {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "part") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = ST_IN_SCORE
+                return .Some(.PartEnd)
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if std.bytes.eq(hdr.name, "measure") {
+                s.total_measures += 1u64
+                if s.total_measures > limits.max_measures {
+                    fail .LimitExceeded { kind: "measures", actual: s.total_measures, limit: limits.max_measures }
+                }
+                let .Some(num) = find_xml_attr(xml, hdr.attrs_start, hdr.attrs_end, "number", limits)? else {
+                    fail .MissingRequiredAttribute { attr: "number", offset: lt }
+                }
+                let width: Option<[u8]> = find_xml_attr(xml, hdr.attrs_start, hdr.attrs_end, "width", limits)?
+                s.pos = hdr.next_pos
+                if hdr.self_closing {
+                    s.pending_measure_end = true
+                } else {
+                    s.state = ST_IN_MEASURE
+                }
+                return .Some(.MeasureStart { number: num, width })
+            }
+            s.pos = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 3u64, limits)? }
+            continue
+        }
+
+        if s.state == ST_IN_TW_MEASURE {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "measure") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = ST_IN_SCORE
+                return .Some(.MeasureEnd)
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if std.bytes.eq(hdr.name, "part") {
+                let .Some(pid) = find_xml_attr(xml, hdr.attrs_start, hdr.attrs_end, "id", limits)? else {
+                    fail .MissingRequiredAttribute { attr: "id", offset: lt }
+                }
+                s.pos = hdr.next_pos
+                if hdr.self_closing {
+                    s.pending_part_end = true
+                } else {
+                    s.state = ST_IN_TW_PART
+                }
+                return .Some(.PartStart { id: pid })
+            }
+            s.pos = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 3u64, limits)? }
+            continue
+        }
+
+        if s.state == ST_IN_PART_LIST {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "part-list") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = ST_IN_SCORE
+                continue
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if !hdr.self_closing && std.bytes.eq(hdr.name, "score-part") {
+                let (spv, after) = scan_stream_score_part(xml, hdr, end, limits)?
+                s.pos = after
+                return .Some(.ScorePart(spv))
+            }
+            s.pos = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 3u64, limits)? }
+            continue
+        }
+
+        if s.state == ST_IN_WORK {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "work") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = ST_IN_SCORE
+                continue
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if !hdr.self_closing && std.bytes.eq(hdr.name, "work-title") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, hdr.name, limits)?
+                s.pos = after
+                return .Some(.WorkTitle { raw: trim_xml_bytes(xml[cs..ce]) })
+            }
+            s.pos = if hdr.self_closing { hdr.next_pos } else { skip_xml_element(xml, hdr.next_pos, end, 3u64, limits)? }
+            continue
+        }
+
+        if s.state == ST_IN_IDENT {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "identification") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = ST_IN_SCORE
+                continue
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if hdr.self_closing {
+                s.pos = hdr.next_pos
+            } else if std.bytes.eq(hdr.name, "creator") {
+                let role: Option<[u8]> = find_xml_attr(xml, hdr.attrs_start, hdr.attrs_end, "type", limits)?
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, hdr.name, limits)?
+                s.pos = after
+                return .Some(.Creator { role, raw: trim_xml_bytes(xml[cs..ce]) })
+            } else if std.bytes.eq(hdr.name, "rights") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, hdr.name, limits)?
+                s.pos = after
+                return .Some(.Rights { raw: trim_xml_bytes(xml[cs..ce]) })
+            } else if std.bytes.eq(hdr.name, "encoding") {
+                s.pos = hdr.next_pos
+                s.state = ST_IN_ENCODING
+            } else {
+                s.pos = skip_xml_element(xml, hdr.next_pos, end, 3u64, limits)?
+            }
+            continue
+        }
+
+        if s.state == ST_IN_ENCODING {
+            let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+            if lt >= end { fail .XmlUnexpectedEof }
+            if xml[lt + 1u64] == '/' {
+                let (cn, after) = scan_close_tag(xml, lt, end)?
+                if !std.bytes.eq(cn, "encoding") { fail .XmlTagMismatch { offset: lt } }
+                s.pos = after
+                s.state = ST_IN_IDENT
+                continue
+            }
+            let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+            if hdr.self_closing {
+                s.pos = hdr.next_pos
+            } else if std.bytes.eq(hdr.name, "software") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, hdr.name, limits)?
+                s.pos = after
+                return .Some(.Software { raw: trim_xml_bytes(xml[cs..ce]) })
+            } else if std.bytes.eq(hdr.name, "encoding-date") {
+                let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, hdr.name, limits)?
+                let raw_d: [u8] = trim_xml_bytes(xml[cs..ce])
+                let (yr, mo, dy) = parse_yyyy_mm_dd_bytes(raw_d, cs)?
+                s.pos = after
+                return .Some(.EncodingDate { year: yr, month: mo, day: dy, raw: raw_d })
+            } else {
+                s.pos = skip_xml_element(xml, hdr.next_pos, end, 4u64, limits)?
+            }
+            continue
+        }
+
+        if s.state == ST_INIT {
+            let p: u64 = next_prolog_tag_pos(xml, s.pos, end, limits)?
+            if p >= end || xml[p + 1u64] == '/' {
+                fail .MissingScoreRoot
+            }
+            let root: XmlTagHeader = scan_open_tag(xml, p, end)?
+            let tw: bool = if std.bytes.eq(root.name, "score-partwise") {
+                false
+            } else if std.bytes.eq(root.name, "score-timewise") {
+                true
+            } else {
+                fail .MissingScoreRoot
+            }
+            if root.self_closing {
+                fail .MissingPartList
+            }
+            let ver: Option<[u8]> = find_xml_attr(xml, root.attrs_start, root.attrs_end, "version", limits)?
+            s.is_timewise = tw
+            s.pos = root.next_pos
+            s.state = ST_IN_SCORE
+            return .Some(.ScoreStart { version: ver, is_timewise: tw })
+        }
+
+        // ST_IN_SCORE
+        let lt: u64 = next_xml_tag_pos(xml, s.pos, end, limits)?
+        if lt >= end { fail .XmlUnexpectedEof }
+        if xml[lt + 1u64] == '/' {
+            let (cn, after) = scan_close_tag(xml, lt, end)?
+            let expected: [u8] = if s.is_timewise { "score-timewise" } else { "score-partwise" }
+            if !std.bytes.eq(cn, expected) { fail .XmlTagMismatch { offset: lt } }
+            if !s.seen_part_list { fail .MissingPartList }
+            s.pos = after
+            s.state = ST_DONE
+            return .Some(.ScoreEnd)
+        }
+        let hdr: XmlTagHeader = scan_open_tag(xml, lt, end)?
+        let nm: [u8] = hdr.name
+        if hdr.self_closing {
+            if std.bytes.eq(nm, "part-list") { s.seen_part_list = true }
+            s.pos = hdr.next_pos
+        } else if !s.is_timewise && nm.len() == 4u64 && std.bytes.eq(nm, "part") {
+            s.total_parts += 1u64
+            if s.total_parts > limits.max_parts {
+                fail .LimitExceeded { kind: "parts", actual: s.total_parts, limit: limits.max_parts }
+            }
+            let .Some(pid) = find_xml_attr(xml, hdr.attrs_start, hdr.attrs_end, "id", limits)? else {
+                fail .MissingRequiredAttribute { attr: "id", offset: lt }
+            }
+            s.pos = hdr.next_pos
+            s.state = ST_IN_PART
+            return .Some(.PartStart { id: pid })
+        } else if s.is_timewise && nm.len() == 7u64 && std.bytes.eq(nm, "measure") {
+            s.total_measures += 1u64
+            if s.total_measures > limits.max_measures {
+                fail .LimitExceeded { kind: "measures", actual: s.total_measures, limit: limits.max_measures }
+            }
+            let .Some(num) = find_xml_attr(xml, hdr.attrs_start, hdr.attrs_end, "number", limits)? else {
+                fail .MissingRequiredAttribute { attr: "number", offset: lt }
+            }
+            let width: Option<[u8]> = find_xml_attr(xml, hdr.attrs_start, hdr.attrs_end, "width", limits)?
+            s.pos = hdr.next_pos
+            s.state = ST_IN_TW_MEASURE
+            return .Some(.MeasureStart { number: num, width })
+        } else if std.bytes.eq(nm, "part-list") {
+            s.seen_part_list = true
+            s.pos = hdr.next_pos
+            s.state = ST_IN_PART_LIST
+        } else if std.bytes.eq(nm, "work") {
+            s.pos = hdr.next_pos
+            s.state = ST_IN_WORK
+        } else if std.bytes.eq(nm, "movement-title") {
+            let (cs, ce, after) = scan_leaf_element_span(xml, hdr.next_pos, end, nm, limits)?
+            s.pos = after
+            return .Some(.MovementTitle { raw: trim_xml_bytes(xml[cs..ce]) })
+        } else if std.bytes.eq(nm, "identification") {
+            s.pos = hdr.next_pos
+            s.state = ST_IN_IDENT
+        } else {
+            s.pos = skip_xml_element(xml, hdr.next_pos, end, 2u64, limits)?
+        }
+    }
+}
+
+/// Folds all [[MusicXmlEvent]] values of a MusicXML document into an accumulator `S` using
+/// strictly zero heap allocations (`@budget(max_heap_allocs: 0)` safe when `step` does not allocate).
+pub fn fold_score_stream<S>(
+    xml: [u8],
+    limits: MusicXmlLimits,
+    move init: S,
+    step: (S, MusicXmlEvent) -> S from { step },
+) -> S fails { MusicXmlError } {
+    let stream: MusicXmlStream = MusicXmlStream.new(xml, limits)?
+    let acc: S = move init
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        acc = step(acc, ev)
+    }
+    acc
+}
+
+/// Scans an entire MusicXML document directly over `[u8]` with strictly zero heap allocations
+/// (`@budget(max_heap_allocs: 0)` safe), returning part, measure, note, pitch-range, and
+/// musical event totals.
+pub fn scan_score_summary(xml: [u8], limits: MusicXmlLimits) -> ScoreSummary fails { MusicXmlError } {
+    let stream: MusicXmlStream = MusicXmlStream.new(xml, limits)?
+    let sum: ScoreSummary = ScoreSummary {}
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        match ev {
+            .ScoreStart { version: _, is_timewise } => {
+                sum.is_timewise = is_timewise
+            }
+            .ScorePart(_) => {
+                sum.part_list_count += 1u64
+            }
+            .PartStart { id: _ } => {
+                sum.part_count += 1u64
+            }
+            .MeasureStart { number: _, width: _ } => {
+                sum.measure_count += 1u64
+            }
+            .Note(nv) => {
+                sum.note_count += 1u64
+                if nv.is_rest() {
+                    sum.rest_count += 1u64
+                }
+                if nv.is_chord() {
+                    sum.chord_note_count += 1u64
+                }
+                if nv.is_grace() {
+                    sum.grace_note_count += 1u64
+                }
+                if nv.has_pitch() {
+                    sum.pitched_note_count += 1u64
+                    let midi: u8 = nv.pitch.to_midi_note()
+                    if midi < sum.min_midi_note {
+                        sum.min_midi_note = midi
+                    }
+                    if midi > sum.max_midi_note {
+                        sum.max_midi_note = midi
+                    }
+                }
+                if nv.duration_raw > 0u32 {
+                    sum.total_duration += nv.duration_raw.to_u64()
+                }
+            }
+            .Backup { duration: _ } => {
+                sum.backup_count += 1u64
+            }
+            .Forward { duration: _, voice: _, staff: _ } => {
+                sum.forward_count += 1u64
+            }
+            .DirectionStart => {
+                sum.direction_count += 1u64
+            }
+            .Barline(_) => {
+                sum.barline_count += 1u64
+            }
+            .Harmony(_) => {
+                sum.harmony_count += 1u64
+            }
+            _ => {}
+        }
+    }
+    sum
+}

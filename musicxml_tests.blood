@@ -1,0 +1,1033 @@
+/// Comprehensive unit and integration test suite for `musicxml` covering W3C MusicXML 4.0
+/// (`score-partwise` & `score-timewise`), multi-instrument scores, all musical primitives,
+/// transforms, writer round-trip, XML edge cases, and XXE/DoS security boundaries.
+namespace musicxml
+
+priv fn build_minimal_c4() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    b.push_str("<!DOCTYPE score-partwise PUBLIC \"-//Recordare//DTD MusicXML 4.0 Partwise//EN\" \"http://www.musicxml.org/dtds/partwise.dtd\">\n")
+    b.push_str("<score-partwise version=\"4.0\">")
+    b.push_str("<part-list><score-part id=\"P1\"><part-name>Music</part-name></score-part></part-list>")
+    b.push_str("<part id=\"P1\"><measure number=\"1\">")
+    b.push_str("<attributes><divisions>1</divisions><key><fifths>0</fifths><mode>major</mode></key>")
+    b.push_str("<time><beats>4</beats><beat-type>4</beat-type></time>")
+    b.push_str("<clef><sign>G</sign><line>2</line></clef></attributes>")
+    b.push_str("<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>")
+    b.push_str("</measure></part></score-partwise>")
+    b.into_str() ?? ""
+}
+
+test "parse_minimal_hello_world_musicxml" {
+    let xml: str = build_minimal_c4()
+    let score: ScorePartwise = parse_score_partwise_str(xml)?
+    assert score.version == .Some("4.0")
+    assert score.part_list.len() == 1u64
+    assert score.part_list[0u64].id == "P1"
+    assert score.part_list[0u64].part_name == "Music"
+    assert score.parts.len() == 1u64
+    assert score.parts[0u64].measures.len() == 1u64
+    let m: Measure = score.parts[0u64].measures[0u64].clone()
+    assert m.number == "1"
+    let attrs: Vec<MeasureAttributes> = m.attributes()
+    assert attrs.len() == 1u64
+    assert attrs[0u64].divisions == .Some(1u32)
+    assert attrs[0u64].keys.len() == 1u64
+    assert attrs[0u64].keys[0u64].fifths == 0i8
+    assert attrs[0u64].keys[0u64].mode == .Some(.Major)
+    assert attrs[0u64].times.len() == 1u64
+    assert attrs[0u64].times[0u64].beats == "4"
+    assert attrs[0u64].times[0u64].beat_type == "4"
+    assert attrs[0u64].clefs.len() == 1u64
+    assert attrs[0u64].clefs[0u64].sign == .G
+    assert attrs[0u64].clefs[0u64].line == .Some(2i16)
+    let notes: Vec<Note> = m.notes()
+    assert notes.len() == 1u64
+    assert notes[0u64].pitch == .Some(Pitch.new(.C, 4u8))
+    assert notes[0u64].duration == .Some(4u32)
+    assert notes[0u64].note_type == .Some(.Whole)
+}
+
+test "pitch_to_midi_and_from_midi_roundtrip" {
+    assert Pitch.new(.C, 4u8).to_midi_note() == 60u8
+    assert Pitch.new(.A, 4u8).to_midi_note() == 69u8
+    assert Pitch.with_semitones(.C, 1i32, 4u8).to_midi_note() == 61u8
+    assert Pitch.with_semitones(.D, -1i32, 4u8).to_midi_note() == 61u8
+    assert Pitch.with_semitones(.B, -1i32, 3u8).to_midi_note() == 58u8
+    assert Pitch.with_semitones(.F, 2i32, 4u8).to_midi_note() == 67u8
+    assert Pitch.new(.C, 0u8).to_midi_note() == 12u8
+    assert Pitch.new(.G, 9u8).to_midi_note() == 127u8
+    // Clamping upper/lower bounds safely
+    assert Pitch.with_semitones(.B, 2i32, 9u8).to_midi_note() == 127u8
+    assert Pitch.with_semitones(.C, -20i32, 0u8).to_midi_note() == 0u8
+
+    let m: u8 = 12u8
+    while m <= 127u8 {
+        let p: Pitch = Pitch.from_midi_note(m)
+        assert p.to_midi_note() == m
+        if m == 127u8 { break }
+        m += 1u8
+    }
+}
+
+test "microtonal_alter_tenths_parse_and_roundtrip" {
+    assert parse_alter_tenths_bytes("1", 0u64)? == 10i32
+    assert parse_alter_tenths_bytes("-1", 0u64)? == -10i32
+    assert parse_alter_tenths_bytes("0.5", 0u64)? == 5i32
+    assert parse_alter_tenths_bytes("-0.5", 0u64)? == -5i32
+    assert parse_alter_tenths_bytes("1.5", 0u64)? == 15i32
+    assert parse_alter_tenths_bytes("-2", 0u64)? == -20i32
+
+    let w: MusicXmlWriter = MusicXmlWriter.new()
+    let p: Part = Part.new("P1")
+    let m: Measure = Measure.new("1")
+    m.push_note(Note.pitched(Pitch.with_tenths(.E, -5i32, 4u8), 2u32, .Quarter))
+    m.push_note(Note.pitched(Pitch.with_tenths(.F, 15i32, 4u8), 2u32, .Quarter))
+    p.push_measure(move m)
+    w.add_part(ScorePart.new("P1", "Microtonal Violin"), move p)
+    let xml: str = w.finish()
+    assert xml.contains("<alter>-0.5</alter>")
+    assert xml.contains("<alter>1.5</alter>")
+    let parsed: ScorePartwise = parse_score_partwise_str(xml)?
+    let notes: Vec<Note> = parsed.parts[0u64].measures[0u64].notes()
+    assert notes[0u64].pitch == .Some(Pitch.with_tenths(.E, -5i32, 4u8))
+    assert notes[1u64].pitch == .Some(Pitch.with_tenths(.F, 15i32, 4u8))
+}
+
+test "piano_two_staves_backup_chords_ties_and_barline" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    b.push_str("<score-partwise version=\"4.0\">")
+    b.push_str("<work><work-title>Prelude in C Minor</work-title></work>")
+    b.push_str("<movement-title>Andante</movement-title>")
+    b.push_str("<identification><creator type=\"composer\">J. S. Bach</creator><rights>Public Domain</rights><encoding><software>PureBlood</software><encoding-date>2026-12-31</encoding-date></encoding></identification>")
+    b.push_str("<part-list><score-part id=\"P1\"><part-name>Piano</part-name><part-abbreviation>Pno.</part-abbreviation><midi-instrument id=\"P1-I1\"><midi-channel>1</midi-channel><midi-program>1</midi-program></midi-instrument></score-part></part-list>")
+    b.push_str("<part id=\"P1\"><measure number=\"1\" width=\"320\">")
+    b.push_str("<attributes><divisions>4</divisions><key><fifths>-3</fifths><mode>minor</mode></key><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves><clef number=\"1\"><sign>G</sign><line>2</line></clef><clef number=\"2\"><sign>F</sign><line>4</line></clef></attributes>")
+    b.push_str("<direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>72</per-minute></metronome></direction-type><staff>1</staff></direction>")
+    b.push_str("<direction placement=\"below\"><direction-type><dynamics><mp/></dynamics></direction-type><staff>1</staff></direction>")
+    // Right hand chord C4 + Eb4 + G4 (half note, tied start)
+    b.push_str("<note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><tie type=\"start\"/><voice>1</voice><type>half</type><stem>up</stem><staff>1</staff></note>")
+    b.push_str("<note><chord/><pitch><step>E</step><alter>-1</alter><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><accidental>flat</accidental><stem>up</stem><staff>1</staff></note>")
+    b.push_str("<note><chord/><pitch><step>G</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>half</type><stem>up</stem><staff>1</staff></note>")
+    // Tied continuation + quarter rest
+    b.push_str("<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><tie type=\"stop\"/><voice>1</voice><type>quarter</type><stem>up</stem><staff>1</staff></note>")
+    b.push_str("<note><rest/><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>")
+    // Backup to start of measure for Left Hand (staff 2)
+    b.push_str("<backup><duration>16</duration></backup>")
+    b.push_str("<note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>5</voice><type>whole</type><staff>2</staff></note>")
+    b.push_str("<barline location=\"right\"><bar-style>light-heavy</bar-style><repeat direction=\"backward\"/></barline>")
+    b.push_str("</measure></part></score-partwise>")
+
+    let xml: str = b.into_str() ?? ""
+    let sc: ScorePartwise = parse_score_partwise_str(xml)?
+    assert sc.work_title == .Some("Prelude in C Minor")
+    assert sc.movement_title == .Some("Andante")
+    let .Some(id) = sc.identification else { assert false; return }
+    assert id.creators.len() == 1u64
+    assert id.creators[0u64].role == .Some("composer")
+    assert id.creators[0u64].name == "J. S. Bach"
+    assert id.encoding_date == .Some("2026-12-31")
+    assert sc.part_list[0u64].part_abbreviation == .Some("Pno.")
+    assert sc.part_list[0u64].midi_channel == .Some(1u8)
+    assert sc.part_list[0u64].midi_program == .Some(1u8)
+
+    let m: Measure = sc.parts[0u64].measures[0u64].clone()
+    assert m.width == .Some("320")
+    let attrs: Vec<MeasureAttributes> = m.attributes()
+    assert attrs[0u64].staves == .Some(2u32)
+    assert attrs[0u64].clefs.len() == 2u64
+    assert attrs[0u64].clefs[0u64].number == .Some(1u8)
+    assert attrs[0u64].clefs[0u64].sign == .G
+    assert attrs[0u64].clefs[1u64].number == .Some(2u8)
+    assert attrs[0u64].clefs[1u64].sign == .F
+    assert attrs[0u64].clefs[1u64].line == .Some(4i16)
+
+    let notes: Vec<Note> = m.notes()
+    assert notes.len() == 6u64
+    assert notes[0u64].tie_start && !notes[0u64].tie_stop
+    assert notes[1u64].is_chord && notes[1u64].accidental == .Some(.Flat)
+    assert notes[2u64].is_chord && notes[2u64].pitch == .Some(Pitch.new(.G, 4u8))
+    assert notes[3u64].tie_stop && !notes[3u64].tie_start
+    assert notes[4u64].is_rest && notes[4u64].staff == .Some(1u8)
+    assert notes[5u64].staff == .Some(2u8) && notes[5u64].voice == .Some("5")
+
+    let dirs: Vec<Direction> = m.directions()
+    assert dirs.len() == 2u64
+    let .Some(mt) = dirs[0u64].metronome else { assert false; return }
+    assert mt.beat_unit == .Quarter && mt.beat_unit_dots == 1u8 && mt.per_minute == "72"
+    assert dirs[1u64].dynamics.len() == 1u64 && dirs[1u64].dynamics[0u64] == .Mp
+
+    let bls: Vec<Barline> = m.barlines()
+    assert bls.len() == 1u64
+    assert bls[0u64].location == .Right
+    assert bls[0u64].bar_style == .Some(.LightHeavy)
+    assert bls[0u64].repeat == .Some(.Backward)
+
+    // Round-trip via writer
+    let rt: ScorePartwise = parse_score_partwise_str(to_xml_pretty(sc))?
+    assert rt == sc
+}
+
+test "string_quartet_four_parts_clefs_g_c_f" {
+    let w: MusicXmlWriter = MusicXmlWriter.new()
+    w.set_work_title("String Quartet Op. 18")
+    w.set_composer("L. van Beethoven")
+
+    let defs: [(str, str, str, u8, u8, ClefSign, i16, Pitch); 4] = [
+        ("P1", "Violin I", "Vln. I", 1u8, 41u8, .G, 2i16, Pitch.new(.A, 4u8)),
+        ("P2", "Violin II", "Vln. II", 2u8, 41u8, .G, 2i16, Pitch.new(.E, 4u8)),
+        ("P3", "Viola", "Vla.", 3u8, 42u8, .C, 3i16, Pitch.new(.C, 4u8)),
+        ("P4", "Violoncello", "Vc.", 4u8, 43u8, .F, 4i16, Pitch.new(.C, 3u8)),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (pid, pname, pabbr, ch, prog, csign, cline, pt) = defs[i]
+        let sp: ScorePart = ScorePart {
+            id: pid.clone(),
+            part_name: pname.clone(),
+            part_abbreviation: .Some(pabbr.clone()),
+            midi_instrument_id: .Some("${pid}-I1"),
+            midi_channel: .Some(ch),
+            midi_program: .Some(prog),
+        }
+        let part: Part = Part.new(pid)
+        let m: Measure = Measure.new("1")
+        let a: MeasureAttributes = MeasureAttributes.new()
+        a.divisions = .Some(2u32)
+        a.keys.push(KeySignature { fifths: 2i8, mode: .Some(.Major) })
+        a.times.push(TimeSignature.new("3", "4"))
+        a.clefs.push(Clef.new(csign, cline))
+        m.push_attributes(move a)
+        m.push_note(Note.pitched(pt, 6u32, .Half))
+        part.push_measure(move m)
+        w.add_part(move sp, move part)
+        i += 1u64
+    }
+
+    let xml: str = w.finish_pretty()
+    let parsed: ScorePartwise = parse_score_partwise_str(xml)?
+    assert parsed.parts.len() == 4u64
+    assert parsed.measure_count() == 4u64
+    assert parsed.note_count() == 4u64
+    assert parsed.parts[2u64].measures[0u64].attributes()[0u64].clefs[0u64].sign == .C
+    assert parsed.parts[2u64].measures[0u64].attributes()[0u64].clefs[0u64].line == .Some(3i16)
+    assert parsed.parts[3u64].measures[0u64].attributes()[0u64].clefs[0u64].sign == .F
+    assert parsed.parts[3u64].measures[0u64].attributes()[0u64].clefs[0u64].line == .Some(4i16)
+}
+
+test "all_key_signatures_fifths_minus7_to_plus7_and_modes" {
+    let modes: [KeyMode; 10] = [
+        .Major, .Minor, .Dorian, .Phrygian, .Lydian,
+        .Mixolydian, .Aeolian, .Locrian, .Ionian, .None,
+    ]
+    let f: i8 = -7i8
+    let idx: u64 = 0u64
+    while f <= 7i8 {
+        let km: KeyMode = modes[idx % 10u64]
+        let xml: str = "<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>K</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><attributes><key><fifths>${f.to_i64()}</fifths><mode>${km.as_str()}</mode></key></attributes></measure></part></score-partwise>"
+        let sc: ScorePartwise = parse_score_partwise_str(xml)?
+        let ks: KeySignature = sc.parts[0u64].measures[0u64].attributes()[0u64].keys[0u64]
+        assert ks.fifths == f
+        assert ks.mode == .Some(km)
+        if f == 7i8 { break }
+        f += 1i8
+        idx += 1u64
+    }
+
+    let bad_lo: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list/><part id=\"P1\"><measure number=\"1\"><attributes><key><fifths>-8</fifths></key></attributes></measure></part></score-partwise>"
+    )
+    let bad_hi: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list/><part id=\"P1\"><measure number=\"1\"><attributes><key><fifths>8</fifths></key></attributes></measure></part></score-partwise>"
+    )
+    assert bad_lo.is_err()
+    assert bad_hi.is_err()
+}
+
+test "time_signatures_4_4_3_4_6_8_5_4_and_compound" {
+    let meters: [(str, str); 6] = [
+        ("4", "4"), ("3", "4"), ("6", "8"), ("5", "4"), ("7", "8"), ("3+2", "8"),
+    ]
+    for (beats, btype) in meters {
+        let xml: str = "<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>T</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><attributes><time><beats>$beats</beats><beat-type>$btype</beat-type></time></attributes></measure></part></score-partwise>"
+        let sc: ScorePartwise = parse_score_partwise_str(xml)?
+        let ts: TimeSignature = sc.parts[0u64].measures[0u64].attributes()[0u64].times[0u64].clone()
+        assert ts.beats == beats
+        assert ts.beat_type == btype
+    }
+}
+
+test "all_14_note_types_parse_and_roundtrip" {
+    let all: [NoteType; 14] = [
+        .Maxima, .Long, .Breve, .Whole, .Half, .Quarter, .Eighth,
+        .Sixteenth, .ThirtySecond, .SixtyFourth, .OneHundredTwentyEighth,
+        .TwoHundredFiftySixth, .FiveHundredTwelfth, .OneThousandTwentyFourth,
+    ]
+    let i: u64 = 0u64
+    while i < 14u64 {
+        let nt: NoteType = all[i]
+        let s: str = nt.as_str()
+        let sb: [u8] = s
+        assert NoteType.from_bytes(sb) == .Some(nt)
+        assert nt.to_code() == (i + 1u64).to_u8()
+        i += 1u64
+    }
+    assert NoteType.from_bytes("invalid").is_none()
+}
+
+test "all_clef_signs_and_octave_change" {
+    let signs: [ClefSign; 7] = [.G, .F, .C, .Percussion, .Tab, .Jianpu, .None]
+    for sg in signs {
+        let sb: [u8] = sg.as_str()
+        assert ClefSign.from_bytes(sb) == .Some(sg)
+    }
+    let xml: str = "<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>Tenor</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><attributes><clef><sign>G</sign><line>2</line><clef-octave-change>-1</clef-octave-change></clef></attributes></measure></part></score-partwise>"
+    let sc: ScorePartwise = parse_score_partwise_str(xml)?
+    let cl: Clef = sc.parts[0u64].measures[0u64].attributes()[0u64].clefs[0u64]
+    assert cl.sign == .G && cl.line == .Some(2i16) && cl.octave_change == .Some(-1i8)
+}
+
+test "all_accidental_values_and_stem_directions" {
+    let accs: [Accidental; 15] = [
+        .Sharp, .Natural, .Flat, .DoubleSharp, .SharpSharp, .FlatFlat,
+        .NaturalSharp, .NaturalFlat, .QuarterFlat, .QuarterSharp,
+        .ThreeQuartersFlat, .ThreeQuartersSharp, .TripleSharp, .TripleFlat, .Other,
+    ]
+    for a in accs {
+        let ab: [u8] = a.as_str()
+        assert Accidental.from_bytes(ab) == .Some(a)
+    }
+    assert Accidental.from_bytes("sori") == .Some(.Other)
+    assert Accidental.from_bytes("bogus").is_none()
+
+    let stems: [StemDirection; 4] = [.Up, .Down, .Double, .None]
+    for st in stems {
+        let sb: [u8] = st.as_str()
+        assert StemDirection.from_bytes(sb) == .Some(st)
+    }
+}
+
+test "all_bar_styles_and_locations" {
+    let styles: [BarStyle; 11] = [
+        .Regular, .Dotted, .Dashed, .Heavy, .LightLight, .LightHeavy,
+        .HeavyLight, .HeavyHeavy, .Tick, .Short, .None,
+    ]
+    for bs in styles {
+        let bsb: [u8] = bs.as_str()
+        assert BarStyle.from_bytes(bsb) == .Some(bs)
+    }
+    assert BarlineLocation.from_bytes("right") == .Some(.Right)
+    assert BarlineLocation.from_bytes("left") == .Some(.Left)
+    assert BarlineLocation.from_bytes("middle") == .Some(.Middle)
+    assert BarlineLocation.from_bytes("center").is_none()
+}
+
+test "all_27_dynamic_marks" {
+    let marks: [DynamicMark; 27] = [
+        .Pppppp, .Ppppp, .Pppp, .Ppp, .Pp, .P, .Mp, .Mf,
+        .F, .Ff, .Fff, .Ffff, .Fffff, .Ffffff,
+        .Fp, .Sf, .Sfp, .Sfpp, .Sfz, .Sffz, .Sfzp,
+        .Rf, .Rfz, .Fz, .Pf, .N, .Other,
+    ]
+    let i: u64 = 0u64
+    while i < 27u64 {
+        let dm: DynamicMark = marks[i]
+        let dmb: [u8] = dm.as_str()
+        assert DynamicMark.from_bytes(dmb) == .Some(dm)
+        assert dm.to_code() == (i + 1u64).to_u8()
+        i += 1u64
+    }
+}
+
+test "tuplets_dots_grace_unpitched_and_lyrics" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>Voice</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\">")
+    b.push_str("<note><grace/><pitch><step>B</step><octave>4</octave></pitch><voice>1</voice><type>16th</type></note>")
+    b.push_str("<note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice><type>eighth</type><dot/><dot/><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><lyric number=\"1\"><syllabic>begin</syllabic><text>Hal</text></lyric></note>")
+    b.push_str("<note><unpitched><display-step>E</display-step><display-octave>4</display-octave></unpitched><duration>2</duration><voice>2</voice><type>quarter</type></note>")
+    b.push_str("</measure></part></score-partwise>")
+    let sc: ScorePartwise = parse_score_partwise_str(b.into_str() ?? "")?
+    let notes: Vec<Note> = sc.parts[0u64].measures[0u64].notes()
+    assert notes.len() == 3u64
+    assert notes[0u64].is_grace && notes[0u64].duration.is_none()
+    assert notes[1u64].dots == 2u8
+    assert notes[1u64].time_modification == .Some(TimeModification { actual_notes: 3u32, normal_notes: 2u32 })
+    assert notes[1u64].lyrics.len() == 1u64
+    assert notes[1u64].lyrics[0u64].number == .Some("1")
+    assert notes[1u64].lyrics[0u64].syllabic == .Some("begin")
+    assert notes[1u64].lyrics[0u64].text == "Hal"
+    assert notes[2u64].is_unpitched
+}
+
+test "backup_forward_words_and_harmony_roundtrip" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>Lead</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\">")
+    b.push_str("<harmony><root><root-step>D</root-step><root-alter>-1</root-alter></root><kind>minor-seventh</kind><bass><bass-step>A</bass-step><bass-alter>-1</bass-alter></bass></harmony>")
+    b.push_str("<direction placement=\"above\"><direction-type><words>espressivo</words></direction-type></direction>")
+    b.push_str("<note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type></note>")
+    b.push_str("<backup><duration>4</duration></backup>")
+    b.push_str("<forward><duration>2</duration><voice>2</voice><staff>1</staff></forward>")
+    b.push_str("<note><pitch><step>D</step><alter>-1</alter><octave>4</octave></pitch><duration>2</duration><voice>2</voice><type>eighth</type></note>")
+    b.push_str("</measure></part></score-partwise>")
+    let sc: ScorePartwise = parse_score_partwise_str(b.into_str() ?? "")?
+    let m: Measure = sc.parts[0u64].measures[0u64].clone()
+    let hms: Vec<Harmony> = m.harmonies()
+    assert hms.len() == 1u64
+    assert hms[0u64].root_step == .D && hms[0u64].root_alter == -10i32
+    assert hms[0u64].kind == .MinorSeventh
+    assert hms[0u64].bass_step == .Some(.A) && hms[0u64].bass_alter == -10i32
+    assert m.directions()[0u64].words.len() == 1u64 && m.directions()[0u64].words[0u64] == "espressivo"
+
+    let rt: ScorePartwise = parse_score_partwise_str(to_xml(sc))?
+    assert rt == sc
+}
+
+test "partwise_to_timewise_and_back_lossless_roundtrip" {
+    let w: MusicXmlWriter = MusicXmlWriter.new()
+    w.set_work_title("Duet")
+    let p1: Part = Part.new("P1")
+    let p2: Part = Part.new("P2")
+    let m1a: Measure = Measure.new("1")
+    m1a.push_note(Note.pitched(Pitch.new(.C, 5u8), 4u32, .Whole))
+    let m2a: Measure = Measure.new("2")
+    m2a.push_note(Note.pitched(Pitch.new(.D, 5u8), 4u32, .Whole))
+    p1.push_measure(move m1a)
+    p1.push_measure(move m2a)
+
+    let m1b: Measure = Measure.new("1")
+    m1b.push_note(Note.pitched(Pitch.new(.C, 3u8), 4u32, .Whole))
+    let m2b: Measure = Measure.new("2")
+    m2b.push_note(Note.pitched(Pitch.new(.G, 2u8), 4u32, .Whole))
+    p2.push_measure(move m1b)
+    p2.push_measure(move m2b)
+
+    w.add_part(ScorePart.new("P1", "Flute"), move p1)
+    w.add_part(ScorePart.new("P2", "Bassoon"), move p2)
+
+    let pw: ScorePartwise = w.score.clone()
+    let tw: ScoreTimewise = partwise_to_timewise(pw)
+    assert tw.measures.len() == 2u64
+    assert tw.measures[0u64].number == "1"
+    assert tw.measures[0u64].parts.len() == 2u64
+    assert tw.measures[0u64].parts[0u64].id == "P1"
+    assert tw.measures[0u64].parts[1u64].id == "P2"
+
+    // Serialize as <score-timewise> and parse back both ways!
+    let tw_xml: str = timewise_to_xml_pretty(tw)
+    assert tw_xml.contains("<score-timewise")
+    let tw_parsed: ScoreTimewise = parse_score_timewise_str(tw_xml)?
+    assert tw_parsed == tw
+    let pw_from_tw_xml: ScorePartwise = parse_score_partwise_str(tw_xml)?
+    assert pw_from_tw_xml == pw
+
+    // Also test parse_score_timewise on <score-partwise> XML
+    let pw_xml: str = to_xml(pw)
+    let tw_from_pw_xml: ScoreTimewise = parse_score_timewise_str(pw_xml)?
+    assert tw_from_pw_xml == tw
+}
+
+test "transpose_semitones_notes_and_harmonies" {
+    let w: MusicXmlWriter = MusicXmlWriter.new()
+    let p: Part = Part.new("P1")
+    let m: Measure = Measure.new("1")
+    m.push_harmony(Harmony { root_step: .C, root_alter: 0i32, kind: .Major, bass_step: .Some(.G), bass_alter: 0i32 })
+    m.push_note(Note.pitched(Pitch.new(.C, 4u8), 4u32, .Quarter))
+    m.push_note(Note.pitched(Pitch.new(.E, 4u8), 4u32, .Quarter))
+    m.push_note(Note.pitched(Pitch.new(.G, 4u8), 4u32, .Quarter))
+    m.push_note(Note.rest(4u32, .Quarter))
+    p.push_measure(move m)
+    w.add_part(ScorePart.new("P1", "Trumpet"), move p)
+
+    let sc: ScorePartwise = w.score.clone()
+    transpose_semitones(mut sc, 2i32)
+    let notes: Vec<Note> = sc.parts[0u64].measures[0u64].notes()
+    assert notes[0u64].pitch == .Some(Pitch.new(.D, 4u8))
+    assert notes[1u64].pitch == .Some(Pitch.with_semitones(.F, 1i32, 4u8))
+    assert notes[2u64].pitch == .Some(Pitch.new(.A, 4u8))
+    assert notes[3u64].is_rest
+    let hm: Harmony = sc.parts[0u64].measures[0u64].harmonies()[0u64]
+    assert hm.root_step == .D && hm.bass_step == .Some(.A)
+
+    // Transpose back down by -2 -> exact original MIDI notes
+    transpose_semitones(mut sc, -2i32)
+    let notes2: Vec<Note> = sc.parts[0u64].measures[0u64].notes()
+    assert notes2[0u64].pitch == .Some(Pitch.new(.C, 4u8))
+    assert notes2[1u64].pitch == .Some(Pitch.new(.E, 4u8))
+    assert notes2[2u64].pitch == .Some(Pitch.new(.G, 4u8))
+}
+
+test "xml_entities_cdata_comments_and_utf8_bom" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_byte(0xEFu8)
+    b.push_byte(0xBBu8)
+    b.push_byte(0xBFu8)
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- header comment -->")
+    b.push_str("<score-partwise version=\"4.0\">")
+    b.push_str("<work><work-title>Romeo &amp; Juliet &lt;Op. 64&gt; &#x266F;</work-title></work>")
+    b.push_str("<movement-title><![CDATA[Scene 1 & Finale]]></movement-title>")
+    b.push_str("<part-list><score-part id=\"P1\"><part-name>Strings &quot;A&quot; &apos;1&apos;</part-name></score-part></part-list>")
+    b.push_str("<part id=\"P1\"><measure number=\"1\"><!-- bar 1 --><note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note></measure></part>")
+    b.push_str("</score-partwise>")
+    let sc: ScorePartwise = parse_score_partwise(b.view_of())?
+    assert sc.work_title == .Some("Romeo & Juliet <Op. 64> ♯")
+    assert sc.movement_title == .Some("Scene 1 & Finale")
+    assert sc.part_list[0u64].part_name == "Strings \"A\" '1'"
+    let rt: ScorePartwise = parse_score_partwise_str(to_xml(sc))?
+    assert rt == sc
+}
+
+test "security_xxe_entity_and_internal_dtd_subset_rejected" {
+    let xxe1: str = "<?xml version=\"1.0\"?><!DOCTYPE score-partwise [<!ENTITY lol \"boom\">]><score-partwise><part-list/></score-partwise>"
+    let r1: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(xxe1)
+    assert r1 == .Err(.XmlEntityForbidden)
+
+    let xxe2: str = "<?xml version=\"1.0\"?><!ENTITY xxe SYSTEM \"file:///etc/passwd\"><score-partwise><part-list/></score-partwise>"
+    let r2: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(xxe2)
+    assert r2 == .Err(.XmlEntityForbidden)
+
+    // External DOCTYPE can also be strictly disabled via limits.allow_doctype_header = false
+    let strict: MusicXmlLimits = MusicXmlLimits { allow_doctype_header: false }
+    let r3: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_with_limits(build_minimal_c4(), strict)
+    assert r3 == .Err(.XmlEntityForbidden)
+
+    // Stream parser rejects internal DTD identically
+    let r4: Result<ScoreSummary, MusicXmlError> = try scan_score_summary(xxe1, MusicXmlLimits.default())
+    assert r4 == .Err(.XmlEntityForbidden)
+}
+
+test "security_defensive_limits_enforced" {
+    let xml: str = build_minimal_c4()
+    let tiny_bytes: MusicXmlLimits = MusicXmlLimits { max_input_bytes: 32u64 }
+    let r1: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_with_limits(xml, tiny_bytes)
+    assert r1.is_err()
+
+    let zero_notes: MusicXmlLimits = MusicXmlLimits { max_notes: 0u64 }
+    let r2: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_with_limits(xml, zero_notes)
+    assert r2.is_err()
+    let r3: Result<ScoreSummary, MusicXmlError> = try scan_score_summary(xml, zero_notes)
+    assert r3.is_err()
+
+    let zero_measures: MusicXmlLimits = MusicXmlLimits { max_measures: 0u64 }
+    let r4: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_with_limits(xml, zero_measures)
+    assert r4.is_err()
+
+    let zero_parts: MusicXmlLimits = MusicXmlLimits { max_parts: 0u64 }
+    let r5: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_with_limits(xml, zero_parts)
+    assert r5.is_err()
+}
+
+test "invalid_inputs_and_malformed_xml_errors" {
+    let bad_utf8: [u8; 3] = [0xFFu8, 0xFEu8, 0x00u8]
+    assert (try parse_score_partwise(bad_utf8)) == .Err(.InvalidUtf8)
+    assert (try scan_score_summary(bad_utf8, MusicXmlLimits.default())) == .Err(.InvalidUtf8)
+
+    assert (try parse_score_partwise_str("")) == .Err(.MissingScoreRoot)
+    assert (try parse_score_partwise_str("<other/>")) == .Err(.MissingScoreRoot)
+    assert (try parse_score_partwise_str("<score-partwise></score-partwise>")) == .Err(.MissingPartList)
+
+    let bad_step: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list/><part id=\"P1\"><measure number=\"1\"><note><pitch><step>H</step><octave>4</octave></pitch><duration>4</duration></note></measure></part></score-partwise>"
+    )
+    assert bad_step.is_err()
+
+    let bad_oct: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list/><part id=\"P1\"><measure number=\"1\"><note><pitch><step>C</step><octave>10</octave></pitch><duration>4</duration></note></measure></part></score-partwise>"
+    )
+    assert bad_oct.is_err()
+
+    let zero_dur: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list/><part id=\"P1\"><measure number=\"1\"><note><rest/><duration>0</duration></note></measure></part></score-partwise>"
+    )
+    assert zero_dur.is_err()
+
+    let bad_date: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><identification><encoding><encoding-date>2026-13-01</encoding-date></encoding></identification><part-list/></score-partwise>"
+    )
+    assert bad_date.is_err()
+
+    let bad_midi: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list><score-part id=\"P1\"><part-name>X</part-name><midi-instrument id=\"I1\"><midi-channel>17</midi-channel></midi-instrument></score-part></part-list></score-partwise>"
+    )
+    assert bad_midi.is_err()
+
+    let mismatch: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list></wrong></score-partwise>"
+    )
+    assert mismatch.is_err()
+
+    let bad_ent: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><work><work-title>&#0;</work-title></work><part-list/></score-partwise>"
+    )
+    assert bad_ent.is_err()
+
+    let surrogate_ent: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><work><work-title>&#xD800;</work-title></work><part-list/></score-partwise>"
+    )
+    assert surrogate_ent.is_err()
+}
+
+test "stream_summary_on_partwise_and_timewise" {
+    let xml: str = build_minimal_c4()
+    let sum: ScoreSummary = scan_score_summary(xml, MusicXmlLimits.default())?
+    assert !sum.is_timewise
+    assert sum.part_list_count == 1u64
+    assert sum.part_count == 1u64
+    assert sum.measure_count == 1u64
+    assert sum.note_count == 1u64
+    assert sum.pitched_note_count == 1u64
+    assert sum.rest_count == 0u64
+    assert sum.total_duration == 4u64
+    assert sum.min_midi_note == 60u8
+    assert sum.max_midi_note == 60u8
+
+    let tw_xml: str = timewise_to_xml(partwise_to_timewise(parse_score_partwise_str(xml)?))
+    let tw_sum: ScoreSummary = scan_score_summary(tw_xml, MusicXmlLimits.default())?
+    assert tw_sum.is_timewise
+    assert tw_sum.note_count == 1u64
+    assert tw_sum.min_midi_note == 60u8
+}
+
+test "fold_score_stream_counts_events_accurately" {
+    let xml: str = build_minimal_c4()
+    let total_dur: u64 = fold_score_stream<u64>(xml, MusicXmlLimits.default(), 0u64) { acc, ev =>
+        match ev {
+            .Note(nv) => acc + nv.duration_raw.to_u64(),
+            _ => acc,
+        }
+    }?
+    assert total_dur == 4u64
+}
+
+test "missing_required_attributes_and_elements" {
+    let no_part_id: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list/><part><measure number=\"1\"/></part></score-partwise>"
+    )
+    assert no_part_id.is_err()
+
+    let no_meas_num: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list/><part id=\"P1\"><measure/></part></score-partwise>"
+    )
+    assert no_meas_num.is_err()
+
+    let no_part_name: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list><score-part id=\"P1\"></score-part></part-list></score-partwise>"
+    )
+    assert no_part_name.is_err()
+
+    let no_backup_dur: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list/><part id=\"P1\"><measure number=\"1\"><backup/></measure></part></score-partwise>"
+    )
+    assert no_backup_dur.is_err()
+
+    let no_fwd_dur: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_str(
+        "<score-partwise><part-list/><part id=\"P1\"><measure number=\"1\"><forward/></measure></part></score-partwise>"
+    )
+    assert no_fwd_dur.is_err()
+}
+
+test "unknown_musicxml_elements_and_attributes_safely_skipped" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("<score-partwise version=\"4.0\">")
+    b.push_str("<defaults><scaling><millimeters>7</millimeters><tenths>40</tenths></scaling></defaults>")
+    b.push_str("<credit page=\"1\"><credit-words>Title</credit-words></credit>")
+    b.push_str("<part-list><part-group type=\"start\" number=\"1\"><group-symbol>bracket</group-symbol></part-group><score-part id=\"P1\"><part-name>Violin</part-name><score-instrument id=\"P1-I1\"><instrument-name>Violin</instrument-name></score-instrument></score-part><part-group type=\"stop\" number=\"1\"/></part-list>")
+    b.push_str("<part id=\"P1\"><measure number=\"1\"><print new-system=\"yes\"/><sound tempo=\"120\"/><note default-x=\"12.5\"><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration><beam number=\"1\">begin</beam><notations><slur type=\"start\"/></notations><type>quarter</type></note></measure></part>")
+    b.push_str("</score-partwise>")
+    let xml: str = b.into_str() ?? ""
+    let sc: ScorePartwise = parse_score_partwise_str(xml)?
+    assert sc.note_count() == 1u64
+    assert sc.parts[0u64].measures[0u64].notes()[0u64].pitch == .Some(Pitch.new(.A, 4u8))
+    let sum: ScoreSummary = scan_score_summary(xml, MusicXmlLimits.default())?
+    assert sum.note_count == 1u64 && sum.min_midi_note == 69u8
+}
+
+test "single_quoted_attributes_and_whitespace_tolerance" {
+    let xml: str = "  <?xml version='1.0' encoding='UTF-8'?>\n<score-partwise version='4.0'>\n<part-list><score-part id='P1'><part-name>  Flute  </part-name></score-part></part-list>\n<part id='P1'><measure number='1'>\n<note><pitch><step> D </step><octave> 5 </octave></pitch><duration> 2 </duration><type> half </type></note>\n</measure></part></score-partwise>"
+    let sc: ScorePartwise = parse_score_partwise_str(xml)?
+    assert sc.version == .Some("4.0")
+    assert sc.part_list[0u64].part_name == "Flute"
+    let n: Note = sc.parts[0u64].measures[0u64].notes()[0u64].clone()
+    assert n.pitch == .Some(Pitch.new(.D, 5u8))
+    assert n.duration == .Some(2u32)
+    assert n.note_type == .Some(.Half)
+}
+
+test "self_closing_empty_measures_and_attributes" {
+    let xml: str = "<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name/></score-part></part-list><part id=\"P1\"><measure number=\"1\"><attributes/><direction/><barline location=\"left\"/></measure><measure number=\"2\"/></part></score-partwise>"
+    let sc: ScorePartwise = parse_score_partwise_str(xml)?
+    assert sc.parts[0u64].measures.len() == 2u64
+    assert sc.parts[0u64].measures[1u64].items.is_empty()
+    let sum: ScoreSummary = scan_score_summary(xml, MusicXmlLimits.default())?
+    assert sum.measure_count == 2u64 && sum.direction_count == 1u64 && sum.barline_count == 1u64
+}
+
+test "multiple_directions_and_multi_dynamic_tags" {
+    let xml: str = "<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>Horn</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><direction placement=\"below\"><direction-type><dynamics><sf/><mp/></dynamics></direction-type><direction-type><words>subito</words></direction-type></direction></measure></part></score-partwise>"
+    let sc: ScorePartwise = parse_score_partwise_str(xml)?
+    let d: Direction = sc.parts[0u64].measures[0u64].directions()[0u64].clone()
+    assert d.dynamics.len() == 2u64
+    assert d.dynamics[0u64] == .Sf && d.dynamics[1u64] == .Mp
+    assert d.words.len() == 1u64 && d.words[0u64] == "subito"
+}
+
+test "harmony_all_kinds_parse_and_roundtrip" {
+    let kinds: [HarmonyKind; 16] = [
+        .Major, .Minor, .Augmented, .Diminished, .Dominant,
+        .MajorSeventh, .MinorSeventh, .DiminishedSeventh, .HalfDiminished,
+        .MajorSixth, .MinorSixth, .SuspendedSecond, .SuspendedFourth,
+        .Power, .None, .Other,
+    ]
+    for k in kinds {
+        let kb: [u8] = k.as_str()
+        assert HarmonyKind.from_bytes(kb) == .Some(k)
+    }
+    assert HarmonyKind.from_bytes("dominant-ninth") == .Some(.Other)
+}
+
+test "midi_program_and_channel_boundaries" {
+    assert parse_midi16_bytes("1", 0u64)? == 1u8
+    assert parse_midi16_bytes("16", 0u64)? == 16u8
+    assert (try parse_midi16_bytes("0", 0u64)).is_err()
+    assert (try parse_midi16_bytes("17", 0u64)).is_err()
+
+    assert parse_midi128_bytes("1", 0u64)? == 1u8
+    assert parse_midi128_bytes("128", 0u64)? == 128u8
+    assert (try parse_midi128_bytes("0", 0u64)).is_err()
+    assert (try parse_midi128_bytes("129", 0u64)).is_err()
+}
+
+test "yyyy_mm_dd_date_parser_boundaries" {
+    let (y, m, d) = parse_yyyy_mm_dd_bytes("2026-12-31", 0u64)?
+    assert y == 2026u16 && m == 12u8 && d == 31u8
+    assert (try parse_yyyy_mm_dd_bytes("2026-00-10", 0u64)).is_err()
+    assert (try parse_yyyy_mm_dd_bytes("2026-12-00", 0u64)).is_err()
+    assert (try parse_yyyy_mm_dd_bytes("2026-12-32", 0u64)).is_err()
+    assert (try parse_yyyy_mm_dd_bytes("2026-1-3", 0u64)).is_err()
+    assert (try parse_yyyy_mm_dd_bytes("not-a-date", 0u64)).is_err()
+}
+
+test "numeric_scalar_parsers_overflow_and_sign" {
+    assert parse_u32_bytes("0", "f", 0u64)? == 0u32
+    assert parse_u32_bytes("4294967295", "f", 0u64)? == 4_294_967_295u32
+    assert (try parse_u32_bytes("4294967296", "f", 0u64)).is_err()
+    assert (try parse_u32_bytes("", "f", 0u64)).is_err()
+    assert (try parse_u32_bytes("-1", "f", 0u64)).is_err()
+
+    assert parse_i32_bytes("-2147483648", "f", 0u64)? == -2_147_483_648i32
+    assert parse_i32_bytes("2147483647", "f", 0u64)? == 2_147_483_647i32
+    assert parse_i32_bytes("+42", "f", 0u64)? == 42i32
+    assert (try parse_i32_bytes("2147483648", "f", 0u64)).is_err()
+    assert (try parse_i32_bytes("-", "f", 0u64)).is_err()
+}
+
+test "decoded_xml_bytes_len_and_segment_streaming" {
+    let raw: [u8] = "A &amp; B &#65; &#x266D; C"
+    let len: u64 = decoded_xml_bytes_len(raw, 0u64)?
+    // "A & B A ♭ C": 1+1+1+1+1+1+1+1+3+1+1 = 13 bytes
+    assert len == 13u64
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dec: str = decode_xml_to_str(raw, 0u64, mut scratch)?
+    assert dec == "A & B A ♭ C"
+    assert dec.len() == len
+}
+
+test "step_semitone_offsets_and_codes" {
+    assert Step.C.semitone_offset() == 0i32
+    assert Step.D.semitone_offset() == 2i32
+    assert Step.E.semitone_offset() == 4i32
+    assert Step.F.semitone_offset() == 5i32
+    assert Step.G.semitone_offset() == 7i32
+    assert Step.A.semitone_offset() == 9i32
+    assert Step.B.semitone_offset() == 11i32
+    assert Step.C.to_code() == 1u8 && Step.B.to_code() == 7u8
+}
+
+test "identification_is_empty_and_multiple_creators" {
+    let id: Identification = Identification.new()
+    assert id.is_empty()
+    let xml: str = "<score-partwise version=\"4.0\"><identification><creator type=\"composer\">Clara Schumann</creator><creator type=\"arranger\">Editor</creator><rights>CC0</rights><encoding><software>App A</software><software>App B</software><encoding-date>2025-05-01</encoding-date></encoding></identification><part-list><score-part id=\"P1\"><part-name>Solo</part-name></score-part></part-list></score-partwise>"
+    let sc: ScorePartwise = parse_score_partwise_str(xml)?
+    let .Some(parsed_id) = sc.identification else { assert false; return }
+    assert !parsed_id.is_empty()
+    assert parsed_id.creators.len() == 2u64
+    assert parsed_id.software.len() == 2u64
+    assert parsed_id.rights.len() == 1u64
+    let rt: ScorePartwise = parse_score_partwise_str(to_xml(sc))?
+    assert rt == sc
+}
+
+test "writer_from_score_and_no_doctype_option" {
+    let w: MusicXmlWriter = MusicXmlWriter.from_score(parse_score_partwise_str(build_minimal_c4())?)
+    w.set_options(WriteOptions { pretty: false, indent_spaces: 2u64, include_doctype: false })
+    let xml: str = w.finish()
+    assert !xml.contains("<!DOCTYPE")
+    assert xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?><score-partwise version=\"4.0\">")
+    let rt: ScorePartwise = parse_score_partwise_str(xml)?
+    assert rt.note_count() == 1u64
+}
+
+test "transpose_semitones_zero_delta_is_noop" {
+    let sc: ScorePartwise = parse_score_partwise_str(build_minimal_c4())?
+    let copy: ScorePartwise = sc.clone()
+    transpose_semitones(mut sc, 0i32)
+    assert sc == copy
+}
+
+test "transpose_semitones_clamps_extreme_shifts" {
+    let w: MusicXmlWriter = MusicXmlWriter.new()
+    let p: Part = Part.new("P1")
+    let m: Measure = Measure.new("1")
+    m.push_note(Note.pitched(Pitch.new(.C, 0u8), 4u32, .Whole))
+    m.push_note(Note.pitched(Pitch.new(.G, 9u8), 4u32, .Whole))
+    p.push_measure(move m)
+    w.add_part(ScorePart.new("P1", "Extreme"), move p)
+    let sc: ScorePartwise = w.score.clone()
+    transpose_semitones(mut sc, -48i32)
+    let n0: Note = sc.parts[0u64].measures[0u64].notes()[0u64].clone()
+    let .Some(p0) = n0.pitch else { assert false; return }
+    // Clamped to lowest representable MusicXML pitch C0 (MIDI 12)
+    assert p0.to_midi_note() == 12u8
+
+    let sc2: ScorePartwise = w.score.clone()
+    transpose_semitones(mut sc2, 48i32)
+    let n1: Note = sc2.parts[0u64].measures[0u64].notes()[1u64].clone()
+    let .Some(p1) = n1.pitch else { assert false; return }
+    assert p1.to_midi_note() == 127u8
+}
+
+test "stream_note_view_helpers_full_fields" {
+    let xml: str = "<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>Vocal</part-name><part-abbreviation>Voc.</part-abbreviation><midi-instrument id=\"P1-I1\"><midi-channel>3</midi-channel><midi-program>53</midi-program></midi-instrument></score-part></part-list><part id=\"P1\"><measure number=\"1\"><note><pitch><step>F</step><alter>1</alter><octave>4</octave></pitch><duration>6</duration><tie type=\"start\"/><voice>1</voice><type>quarter</type><dot/><accidental>sharp</accidental><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><stem>up</stem><staff>1</staff><lyric number=\"1\"><text>La</text></lyric></note></measure></part></score-partwise>"
+    let raw: [u8] = xml
+    let stream: MusicXmlStream = MusicXmlStream.new(raw, MusicXmlLimits.default())?
+    let saw_sp: bool = false
+    let saw_note: bool = false
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        match ev {
+            .ScorePart(spv) => {
+                saw_sp = true
+                assert std.bytes.eq(spv.id_bytes(raw), "P1")
+                assert std.bytes.eq(spv.name_bytes(raw), "Vocal")
+                assert spv.channel() == .Some(3u8)
+                assert spv.program() == .Some(53u8)
+                match spv.abbr_bytes(raw) {
+                    .Some(ab) => assert std.bytes.eq(ab, "Voc."),
+                    .None => assert false,
+                }
+            }
+            .Note(nv) => {
+                saw_note = true
+                assert nv.has_pitch() && !nv.is_rest() && !nv.is_chord() && !nv.is_grace()
+                assert nv.pitch == Pitch.with_semitones(.F, 1i32, 4u8)
+                assert nv.pitch.to_midi_note() == 66u8
+                assert nv.duration() == .Some(6u32)
+                assert nv.tie_start() && !nv.tie_stop()
+                assert nv.dots == 1u8
+                assert nv.note_type_code == NoteType.Quarter.to_code()
+                assert nv.accidental_code == Accidental.Sharp.to_code()
+                assert nv.stem_code == StemDirection.Up.to_code()
+                assert nv.staff() == .Some(1u8)
+                assert nv.time_modification() == .Some(TimeModification { actual_notes: 3u32, normal_notes: 2u32 })
+                match nv.voice_bytes(raw) {
+                    .Some(vc) => assert std.bytes.eq(vc, "1"),
+                    .None => assert false,
+                }
+                match nv.lyric_bytes(raw) {
+                    .Some(lt) => assert std.bytes.eq(lt, "La"),
+                    .None => assert false,
+                }
+            }
+            _ => {}
+        }
+    }
+    assert saw_sp && saw_note
+    assert stream.total_notes() == 1u64
+}
+
+test "measure_accessors_empty_and_populated" {
+    let m: Measure = Measure.new("42")
+    assert m.note_count() == 0u64
+    assert m.notes().is_empty()
+    assert m.attributes().is_empty()
+    assert m.directions().is_empty()
+    assert m.barlines().is_empty()
+    assert m.harmonies().is_empty()
+    m.push_backup(Backup { duration: 4u32 })
+    m.push_forward(Forward { duration: 2u32, voice: .Some("2"), staff: .Some(1u8) })
+    assert m.items.len() == 2u64
+}
+
+test "deep_unknown_nesting_respects_max_depth" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("<score-partwise version=\"4.0\"><part-list/>")
+    let i: u64 = 0u64
+    while i < 20u64 {
+        b.push_str("<x>")
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 20u64 {
+        b.push_str("</x>")
+        j += 1u64
+    }
+    b.push_str("</score-partwise>")
+    let xml: str = b.into_str() ?? ""
+    let tight: MusicXmlLimits = MusicXmlLimits { max_depth: 10u64 }
+    let r1: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_with_limits(xml, tight)
+    assert r1.is_err()
+    let r2: Result<ScoreSummary, MusicXmlError> = try scan_score_summary(xml, tight)
+    assert r2.is_err()
+}
+
+test "stream_direction_staff_metronome_dynamics_words_events" {
+    let xml: str = "<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>Pno</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>108</per-minute></metronome></direction-type><staff>1</staff></direction><direction placement=\"below\"><direction-type><dynamics><ff/></dynamics></direction-type><direction-type><words>molto</words></direction-type></direction></measure></part></score-partwise>"
+    let stream: MusicXmlStream = MusicXmlStream.new(xml, MusicXmlLimits.default())?
+    let saw_metro: bool = false
+    let saw_staff: bool = false
+    let saw_dyn: bool = false
+    let saw_words: bool = false
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        match ev {
+            .Metronome { beat_unit, dots, per_minute } => {
+                saw_metro = beat_unit == .Quarter && dots == 0u8 && std.bytes.eq(per_minute, "108")
+            }
+            .DirectionStaff { staff } => {
+                saw_staff = staff == 1u8
+            }
+            .Dynamic(dm) => {
+                saw_dyn = dm == .Ff
+            }
+            .Words { raw } => {
+                saw_words = std.bytes.eq(raw, "molto")
+            }
+            _ => {}
+        }
+    }
+    assert saw_metro && saw_staff && saw_dyn && saw_words
+}
+
+test "xml_strip_bom_with_and_without_bom" {
+    assert xml_strip_bom("<score-partwise/>") == 0u64
+    let bom: [u8; 4] = [0xEFu8, 0xBBu8, 0xBFu8, '<']
+    assert xml_strip_bom(bom) == 3u64
+    assert xml_strip_bom([]) == 0u64
+}
+
+test "pitch_semitones_helper" {
+    assert Pitch.with_semitones(.A, -1i32, 4u8).semitones() == -1i32
+    assert Pitch.with_semitones(.G, 2i32, 4u8).semitones() == 2i32
+    assert Pitch.with_tenths(.D, 15i32, 4u8).semitones() == 1i32
+    assert Pitch.new(.C, 4u8).semitones() == 0i32
+}
+
+test "score_timewise_empty_and_direct_parse" {
+    let tw: ScoreTimewise = ScoreTimewise.new()
+    assert tw.version == .Some("4.0")
+    assert tw.measures.is_empty()
+    let xml: str = "<score-timewise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>Oboe</part-name></score-part></part-list><measure number=\"1\"><part id=\"P1\"><note><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note></part></measure></score-timewise>"
+    let parsed: ScoreTimewise = parse_score_timewise_str(xml)?
+    assert parsed.measures.len() == 1u64
+    assert parsed.measures[0u64].parts.len() == 1u64
+    assert parsed.measures[0u64].parts[0u64].items.len() == 1u64
+}
+
+test "max_attrs_per_tag_limit_enforced" {
+    let xml: str = "<score-partwise a=\"1\" b=\"2\" c=\"3\" version=\"4.0\"><part-list/></score-partwise>"
+    let tight: MusicXmlLimits = MusicXmlLimits { max_attrs_per_tag: 2u64 }
+    let r1: Result<ScorePartwise, MusicXmlError> = try parse_score_partwise_with_limits(xml, tight)
+    assert r1.is_err()
+    let r2: Result<ScoreSummary, MusicXmlError> = try scan_score_summary(xml, tight)
+    assert r2.is_err()
+}
+
+test "writer_escapes_special_chars_in_attrs_and_text" {
+    let w: MusicXmlWriter = MusicXmlWriter.new()
+    w.set_work_title("A & B < C > D")
+    w.set_movement_title("Part \"One\" & More")
+    w.set_composer("Smith & Jones")
+    let p: Part = Part.new("P1")
+    let m: Measure = Measure.new("1")
+    m.push_note(Note.pitched(Pitch.new(.C, 4u8), 4u32, .Whole))
+    p.push_measure(move m)
+    w.add_part(ScorePart.new("P1", "Violin \"Solo\" & Co."), move p)
+    let xml: str = w.finish_pretty()
+    assert xml.contains("&amp;")
+    assert xml.contains("&lt;")
+    assert xml.contains("&gt;")
+    let parsed: ScorePartwise = parse_score_partwise_str(xml)?
+    assert parsed.work_title == .Some("A & B < C > D")
+    assert parsed.movement_title == .Some("Part \"One\" & More")
+    assert parsed.part_list[0u64].part_name == "Violin \"Solo\" & Co."
+}
+
+test "repeat_direction_and_barline_roundtrip" {
+    let w: MusicXmlWriter = MusicXmlWriter.new()
+    let p: Part = Part.new("P1")
+    let m: Measure = Measure.new("1")
+    m.push_barline(Barline { location: .Left, bar_style: .Some(.HeavyLight), repeat: .Some(.Forward) })
+    m.push_note(Note.pitched(Pitch.new(.G, 4u8), 4u32, .Whole))
+    m.push_barline(Barline { location: .Right, bar_style: .Some(.LightHeavy), repeat: .Some(.Backward) })
+    p.push_measure(move m)
+    w.add_part(ScorePart.new("P1", "Repeat"), move p)
+    let rt: ScorePartwise = parse_score_partwise_str(w.finish())?
+    let bls: Vec<Barline> = rt.parts[0u64].measures[0u64].barlines()
+    assert bls.len() == 2u64
+    assert bls[0u64].location == .Left && bls[0u64].repeat == .Some(.Forward)
+    assert bls[1u64].location == .Right && bls[1u64].repeat == .Some(.Backward)
+}
+
+test "pitch_alter_zero_omitted_and_non_zero_emitted" {
+    let w: MusicXmlWriter = MusicXmlWriter.new()
+    let p: Part = Part.new("P1")
+    let m: Measure = Measure.new("1")
+    m.push_note(Note.pitched(Pitch.new(.C, 4u8), 2u32, .Half))
+    m.push_note(Note.pitched(Pitch.with_semitones(.F, 1i32, 4u8), 2u32, .Half))
+    p.push_measure(move m)
+    w.add_part(ScorePart.new("P1", "Alt"), move p)
+    let xml: str = w.finish()
+    assert xml.contains("<step>C</step><octave>4</octave>")
+    assert xml.contains("<step>F</step><alter>1</alter><octave>4</octave>")
+}
+
+test "stream_and_dom_agree_on_score_without_version_attr" {
+    let xml: str = "<score-partwise><part-list><score-part id=\"P1\"><part-name>NoVer</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><type>quarter</type></note></measure></part></score-partwise>"
+    let sc: ScorePartwise = parse_score_partwise_str(xml)?
+    assert sc.version.is_none()
+    let sum: ScoreSummary = scan_score_summary(xml, MusicXmlLimits.default())?
+    assert sum.note_count == 1u64 && sum.min_midi_note == 64u8
+}
+
+test "stream_skips_nested_comments_and_pis_cleanly" {
+    let xml: str = "<?xml version=\"1.0\"?><?mxml-custom foo=\"bar\"?><!-- a --><score-partwise version=\"4.0\"><!-- b --><part-list><score-part id=\"P1\"><part-name>C<!-- inner -->ello</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><!-- c --><note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><type>whole</type></note></measure></part></score-partwise>"
+    let sc: ScorePartwise = parse_score_partwise_str(xml)?
+    assert sc.part_list[0u64].part_name == "Cello"
+    let sum: ScoreSummary = scan_score_summary(xml, MusicXmlLimits.default())?
+    assert sum.note_count == 1u64 && sum.min_midi_note == 48u8
+}
+
+test "note_view_absent_optionals_return_none" {
+    let xml: str = "<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>Min</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><note><rest/><duration>1</duration></note></measure></part></score-partwise>"
+    let raw: [u8] = xml
+    let st: MusicXmlStream = MusicXmlStream.new(raw, MusicXmlLimits.default())?
+    let saw: bool = false
+    loop {
+        let .Some(ev) = st.next()? else { break }
+        match ev {
+            .Note(nv) => {
+                saw = true
+                assert nv.is_rest() && !nv.has_pitch()
+                assert nv.voice_bytes(raw).is_none()
+                assert nv.lyric_bytes(raw).is_none()
+                assert nv.staff().is_none()
+                assert nv.time_modification().is_none()
+                assert nv.note_type_code == 0u8
+                assert nv.accidental_code == 0u8
+                assert nv.stem_code == 0u8
+            }
+            _ => {}
+        }
+    }
+    assert saw
+}

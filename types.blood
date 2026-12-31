@@ -1,0 +1,1310 @@
+/// Core W3C MusicXML 4.0 musical primitives and score data model (`ScorePartwise`,
+/// `ScoreTimewise`, `Part`, `Measure`, `Note`, `Pitch`, `MeasureAttributes`, `Direction`,
+/// `Barline`, `Harmony`, and `ScoreSummary`).
+namespace musicxml
+
+// ---------------------------------------------------------------------------
+// 1. Musical Primitives (@derive(Copy, Eq, Show))
+// ---------------------------------------------------------------------------
+
+/// Diatonic pitch step (`C` through `B`) in the Western 7-letter scale.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    C
+    D
+    E
+    F
+    G
+    A
+    B
+}
+
+/// Returns the canonical MusicXML string (`"C"`..`"B"`) for a [[Step]].
+pub fn Step.as_str(s: Step) -> str {
+    match s {
+        .C => "C",
+        .D => "D",
+        .E => "E",
+        .F => "F",
+        .G => "G",
+        .A => "A",
+        .B => "B",
+    }
+}
+
+/// Returns the semitone offset above C (`0, 2, 4, 5, 7, 9, 11`) for a [[Step]].
+pub fn Step.semitone_offset(s: Step) -> i32 {
+    match s {
+        .C => 0i32,
+        .D => 2i32,
+        .E => 4i32,
+        .F => 5i32,
+        .G => 7i32,
+        .A => 9i32,
+        .B => 11i32,
+    }
+}
+
+/// Returns the canonical numeric code (`1..=7`) for deterministic hashing.
+pub fn Step.to_code(s: Step) -> u8 {
+    match s {
+        .C => 1u8,
+        .D => 2u8,
+        .E => 3u8,
+        .F => 4u8,
+        .G => 5u8,
+        .A => 6u8,
+        .B => 7u8,
+    }
+}
+
+/// Parses a single-byte diatonic step (`'C'`..`'B'`).
+pub fn Step.from_bytes(b: [u8]) -> Option<Step> {
+    if b.len() != 1u64 {
+        return .None
+    }
+    match b[0u64] {
+        'C' => .Some(.C),
+        'D' => .Some(.D),
+        'E' => .Some(.E),
+        'F' => .Some(.F),
+        'G' => .Some(.G),
+        'A' => .Some(.A),
+        'B' => .Some(.B),
+        _ => .None,
+    }
+}
+
+/// Musical pitch represented by diatonic [[Step]], chromatic/microtonal `alter` in
+/// **tenths of a semitone** (e.g. `0` = natural, `10` = +1 sharp, `-10` = -1 flat,
+/// `20` = double sharp, `5` = quarter-tone sharp), and ISO octave (`0..=9`, middle C = `4`).
+@derive(Copy, Eq, Show)
+pub struct Pitch {
+    pub step: Step
+    /// Chromatic alteration in tenths of a semitone (`10` = +1 semitone, `-10` = -1 semitone).
+    pub alter: i32 = 0i32
+    /// MusicXML octave (`0..=9`; C4 is MIDI 60).
+    pub octave: u8
+}
+
+/// Constructs a natural [[Pitch]] (`alter = 0`).
+pub fn Pitch.new(step: Step, octave: u8) -> Pitch {
+    Pitch { step, alter: 0i32, octave }
+}
+
+/// Constructs a [[Pitch]] with an integer semitone alteration (`+1` sharp, `-1` flat, etc.).
+pub fn Pitch.with_semitones(step: Step, semitones: i32, octave: u8) -> Pitch {
+    Pitch { step, alter: semitones * 10i32, octave }
+}
+
+/// Constructs a [[Pitch]] with an explicit tenths-of-a-semitone alteration.
+pub fn Pitch.with_tenths(step: Step, alter_tenths: i32, octave: u8) -> Pitch {
+    Pitch { step, alter: alter_tenths, octave }
+}
+
+/// Returns the integer semitone alteration (`alter / 10`).
+pub fn Pitch.semitones(p: Pitch) -> i32 {
+    p.alter / 10i32
+}
+
+/// Converts a [[Pitch]] to its standard MIDI note number (`0..=127`, C4 = `60`, A4 = `69`).
+pub fn Pitch.to_midi_note(p: Pitch) -> u8 {
+    let raw: i32 = (p.octave.to_i32() + 1i32) * 12i32 + p.step.semitone_offset() + (p.alter / 10i32)
+    if raw < 0i32 {
+        0u8
+    } else if raw > 127i32 {
+        127u8
+    } else {
+        raw.to_u8()
+    }
+}
+
+/// Constructs a chromatic [[Pitch]] from a MIDI note number (`12..=127` = C0..G9, clamped to
+/// the valid MusicXML 4.0 octave range `0..=9`, using sharps for black keys).
+pub fn Pitch.from_midi_note(midi: u8) -> Pitch {
+    let m: u8 = if midi < 12u8 { 12u8 } else if midi > 127u8 { 127u8 } else { midi }
+    let oct: u8 = (m / 12u8) - 1u8
+    let pc: u8 = m % 12u8
+    match pc {
+        0u8 => Pitch { step: .C, alter: 0i32, octave: oct },
+        1u8 => Pitch { step: .C, alter: 10i32, octave: oct },
+        2u8 => Pitch { step: .D, alter: 0i32, octave: oct },
+        3u8 => Pitch { step: .D, alter: 10i32, octave: oct },
+        4u8 => Pitch { step: .E, alter: 0i32, octave: oct },
+        5u8 => Pitch { step: .F, alter: 0i32, octave: oct },
+        6u8 => Pitch { step: .F, alter: 10i32, octave: oct },
+        7u8 => Pitch { step: .G, alter: 0i32, octave: oct },
+        8u8 => Pitch { step: .G, alter: 10i32, octave: oct },
+        9u8 => Pitch { step: .A, alter: 0i32, octave: oct },
+        10u8 => Pitch { step: .A, alter: 10i32, octave: oct },
+        _ => Pitch { step: .B, alter: 0i32, octave: oct },
+    }
+}
+
+/// Graphic note duration type (`maxima` down to `1024th`) per W3C MusicXML 4.0.
+@derive(Copy, Eq, Show)
+pub enum NoteType {
+    Maxima
+    Long
+    Breve
+    Whole
+    Half
+    Quarter
+    Eighth
+    Sixteenth
+    ThirtySecond
+    SixtyFourth
+    OneHundredTwentyEighth
+    TwoHundredFiftySixth
+    FiveHundredTwelfth
+    OneThousandTwentyFourth
+}
+
+/// Returns the canonical MusicXML `<type>` text for a [[NoteType]].
+pub fn NoteType.as_str(nt: NoteType) -> str {
+    match nt {
+        .Maxima => "maxima",
+        .Long => "long",
+        .Breve => "breve",
+        .Whole => "whole",
+        .Half => "half",
+        .Quarter => "quarter",
+        .Eighth => "eighth",
+        .Sixteenth => "16th",
+        .ThirtySecond => "32nd",
+        .SixtyFourth => "64th",
+        .OneHundredTwentyEighth => "128th",
+        .TwoHundredFiftySixth => "256th",
+        .FiveHundredTwelfth => "512th",
+        .OneThousandTwentyFourth => "1024th",
+    }
+}
+
+/// Returns the canonical numeric code (`1..=14`) for a [[NoteType]].
+pub fn NoteType.to_code(nt: NoteType) -> u8 {
+    match nt {
+        .Maxima => 1u8,
+        .Long => 2u8,
+        .Breve => 3u8,
+        .Whole => 4u8,
+        .Half => 5u8,
+        .Quarter => 6u8,
+        .Eighth => 7u8,
+        .Sixteenth => 8u8,
+        .ThirtySecond => 9u8,
+        .SixtyFourth => 10u8,
+        .OneHundredTwentyEighth => 11u8,
+        .TwoHundredFiftySixth => 12u8,
+        .FiveHundredTwelfth => 13u8,
+        .OneThousandTwentyFourth => 14u8,
+    }
+}
+
+/// Parses a MusicXML `<type>` / `<beat-unit>` value from raw bytes.
+pub fn NoteType.from_bytes(b: [u8]) -> Option<NoteType> {
+    let n: u64 = b.len()
+    if n == 7u64 && std.bytes.eq(b, "quarter") { return .Some(.Quarter) }
+    if n == 6u64 {
+        if std.bytes.eq(b, "eighth") { return .Some(.Eighth) }
+        if std.bytes.eq(b, "maxima") { return .Some(.Maxima) }
+        if std.bytes.eq(b, "1024th") { return .Some(.OneThousandTwentyFourth) }
+    } else if n == 4u64 {
+        if std.bytes.eq(b, "half") { return .Some(.Half) }
+        if std.bytes.eq(b, "16th") { return .Some(.Sixteenth) }
+        if std.bytes.eq(b, "32nd") { return .Some(.ThirtySecond) }
+        if std.bytes.eq(b, "64th") { return .Some(.SixtyFourth) }
+        if std.bytes.eq(b, "long") { return .Some(.Long) }
+    } else if n == 5u64 {
+        if std.bytes.eq(b, "whole") { return .Some(.Whole) }
+        if std.bytes.eq(b, "breve") { return .Some(.Breve) }
+        if std.bytes.eq(b, "128th") { return .Some(.OneHundredTwentyEighth) }
+        if std.bytes.eq(b, "256th") { return .Some(.TwoHundredFiftySixth) }
+        if std.bytes.eq(b, "512th") { return .Some(.FiveHundredTwelfth) }
+    }
+    .None
+}
+
+/// Written accidental values in MusicXML 4.0.
+@derive(Copy, Eq, Show)
+pub enum Accidental {
+    Sharp
+    Natural
+    Flat
+    DoubleSharp
+    SharpSharp
+    FlatFlat
+    NaturalSharp
+    NaturalFlat
+    QuarterFlat
+    QuarterSharp
+    ThreeQuartersFlat
+    ThreeQuartersSharp
+    TripleSharp
+    TripleFlat
+    Other
+}
+
+/// Returns the canonical MusicXML `<accidental>` string.
+pub fn Accidental.as_str(a: Accidental) -> str {
+    match a {
+        .Sharp => "sharp",
+        .Natural => "natural",
+        .Flat => "flat",
+        .DoubleSharp => "double-sharp",
+        .SharpSharp => "sharp-sharp",
+        .FlatFlat => "flat-flat",
+        .NaturalSharp => "natural-sharp",
+        .NaturalFlat => "natural-flat",
+        .QuarterFlat => "quarter-flat",
+        .QuarterSharp => "quarter-sharp",
+        .ThreeQuartersFlat => "three-quarters-flat",
+        .ThreeQuartersSharp => "three-quarters-sharp",
+        .TripleSharp => "triple-sharp",
+        .TripleFlat => "triple-flat",
+        .Other => "other",
+    }
+}
+
+/// Returns the canonical numeric code (`1..=15`) for an [[Accidental]].
+pub fn Accidental.to_code(a: Accidental) -> u8 {
+    match a {
+        .Sharp => 1u8,
+        .Natural => 2u8,
+        .Flat => 3u8,
+        .DoubleSharp => 4u8,
+        .SharpSharp => 5u8,
+        .FlatFlat => 6u8,
+        .NaturalSharp => 7u8,
+        .NaturalFlat => 8u8,
+        .QuarterFlat => 9u8,
+        .QuarterSharp => 10u8,
+        .ThreeQuartersFlat => 11u8,
+        .ThreeQuartersSharp => 12u8,
+        .TripleSharp => 13u8,
+        .TripleFlat => 14u8,
+        .Other => 15u8,
+    }
+}
+
+/// Parses a MusicXML `<accidental>` value from raw bytes.
+pub fn Accidental.from_bytes(b: [u8]) -> Option<Accidental> {
+    let n: u64 = b.len()
+    if n == 5u64 && std.bytes.eq(b, "sharp") { return .Some(.Sharp) }
+    if n == 4u64 && std.bytes.eq(b, "flat") { return .Some(.Flat) }
+    if n == 7u64 && std.bytes.eq(b, "natural") { return .Some(.Natural) }
+    if n == 12u64 {
+        if std.bytes.eq(b, "double-sharp") { return .Some(.DoubleSharp) }
+        if std.bytes.eq(b, "natural-flat") { return .Some(.NaturalFlat) }
+        if std.bytes.eq(b, "quarter-flat") { return .Some(.QuarterFlat) }
+        if std.bytes.eq(b, "triple-sharp") { return .Some(.TripleSharp) }
+    } else if n == 11u64 {
+        if std.bytes.eq(b, "sharp-sharp") { return .Some(.SharpSharp) }
+        if std.bytes.eq(b, "triple-flat") { return .Some(.TripleFlat) }
+    } else if n == 9u64 && std.bytes.eq(b, "flat-flat") {
+        return .Some(.FlatFlat)
+    } else if n == 13u64 {
+        if std.bytes.eq(b, "natural-sharp") { return .Some(.NaturalSharp) }
+        if std.bytes.eq(b, "quarter-sharp") { return .Some(.QuarterSharp) }
+    } else if n == 19u64 && std.bytes.eq(b, "three-quarters-flat") {
+        return .Some(.ThreeQuartersFlat)
+    } else if n == 20u64 && std.bytes.eq(b, "three-quarters-sharp") {
+        return .Some(.ThreeQuartersSharp)
+    }
+    if n == 5u64 && std.bytes.eq(b, "other") { return .Some(.Other) }
+    if n > 0u64 {
+        // Accept any other W3C SMuFL / microtonal accidental value as .Other
+        if std.bytes.eq(b, "sori") || std.bytes.eq(b, "koron")
+            || std.bytes.eq(b, "sharp-down") || std.bytes.eq(b, "sharp-up")
+            || std.bytes.eq(b, "flat-down") || std.bytes.eq(b, "flat-up")
+            || std.bytes.eq(b, "natural-down") || std.bytes.eq(b, "natural-up")
+            || std.bytes.eq(b, "slash-sharp") || std.bytes.eq(b, "slash-flat")
+            || std.bytes.eq(b, "slash-quarter-sharp") || std.bytes.eq(b, "double-slash-flat") {
+            return .Some(.Other)
+        }
+    }
+    .None
+}
+
+/// Clef sign (`G`, `F`, `C`, `percussion`, `TAB`, `jianpu`, `none`).
+@derive(Copy, Eq, Show)
+pub enum ClefSign {
+    G
+    F
+    C
+    Percussion
+    Tab
+    Jianpu
+    None
+}
+
+/// Returns the canonical MusicXML `<sign>` string for a [[ClefSign]].
+pub fn ClefSign.as_str(s: ClefSign) -> str {
+    match s {
+        .G => "G",
+        .F => "F",
+        .C => "C",
+        .Percussion => "percussion",
+        .Tab => "TAB",
+        .Jianpu => "jianpu",
+        .None => "none",
+    }
+}
+
+/// Returns the canonical numeric code (`1..=7`) for a [[ClefSign]].
+pub fn ClefSign.to_code(s: ClefSign) -> u8 {
+    match s {
+        .G => 1u8,
+        .F => 2u8,
+        .C => 3u8,
+        .Percussion => 4u8,
+        .Tab => 5u8,
+        .Jianpu => 6u8,
+        .None => 7u8,
+    }
+}
+
+/// Parses a MusicXML `<sign>` value from raw bytes.
+pub fn ClefSign.from_bytes(b: [u8]) -> Option<ClefSign> {
+    let n: u64 = b.len()
+    if n == 1u64 {
+        match b[0u64] {
+            'G' => return .Some(.G),
+            'F' => return .Some(.F),
+            'C' => return .Some(.C),
+            _ => return .None,
+        }
+    }
+    if n == 3u64 && std.bytes.eq(b, "TAB") { return .Some(.Tab) }
+    if n == 4u64 && std.bytes.eq(b, "none") { return .Some(.None) }
+    if n == 6u64 && std.bytes.eq(b, "jianpu") { return .Some(.Jianpu) }
+    if n == 10u64 && std.bytes.eq(b, "percussion") { return .Some(.Percussion) }
+    .None
+}
+
+/// Traditional key signature mode in W3C MusicXML 4.0.
+@derive(Copy, Eq, Show)
+pub enum KeyMode {
+    Major
+    Minor
+    Dorian
+    Phrygian
+    Lydian
+    Mixolydian
+    Aeolian
+    Locrian
+    Ionian
+    None
+}
+
+/// Returns the canonical MusicXML `<mode>` string.
+pub fn KeyMode.as_str(m: KeyMode) -> str {
+    match m {
+        .Major => "major",
+        .Minor => "minor",
+        .Dorian => "dorian",
+        .Phrygian => "phrygian",
+        .Lydian => "lydian",
+        .Mixolydian => "mixolydian",
+        .Aeolian => "aeolian",
+        .Locrian => "locrian",
+        .Ionian => "ionian",
+        .None => "none",
+    }
+}
+
+/// Returns the canonical numeric code (`1..=10`) for a [[KeyMode]].
+pub fn KeyMode.to_code(m: KeyMode) -> u8 {
+    match m {
+        .Major => 1u8,
+        .Minor => 2u8,
+        .Dorian => 3u8,
+        .Phrygian => 4u8,
+        .Lydian => 5u8,
+        .Mixolydian => 6u8,
+        .Aeolian => 7u8,
+        .Locrian => 8u8,
+        .Ionian => 9u8,
+        .None => 10u8,
+    }
+}
+
+/// Parses a MusicXML `<mode>` value from raw bytes.
+pub fn KeyMode.from_bytes(b: [u8]) -> Option<KeyMode> {
+    let n: u64 = b.len()
+    if n == 5u64 {
+        if std.bytes.eq(b, "major") { return .Some(.Major) }
+        if std.bytes.eq(b, "minor") { return .Some(.Minor) }
+    } else if n == 6u64 {
+        if std.bytes.eq(b, "dorian") { return .Some(.Dorian) }
+        if std.bytes.eq(b, "lydian") { return .Some(.Lydian) }
+        if std.bytes.eq(b, "ionian") { return .Some(.Ionian) }
+    } else if n == 7u64 {
+        if std.bytes.eq(b, "aeolian") { return .Some(.Aeolian) }
+        if std.bytes.eq(b, "locrian") { return .Some(.Locrian) }
+    } else if n == 8u64 && std.bytes.eq(b, "phrygian") {
+        return .Some(.Phrygian)
+    } else if n == 10u64 && std.bytes.eq(b, "mixolydian") {
+        return .Some(.Mixolydian)
+    } else if n == 4u64 && std.bytes.eq(b, "none") {
+        return .Some(.None)
+    }
+    .None
+}
+
+/// Note stem direction (`up`, `down`, `double`, `none`).
+@derive(Copy, Eq, Show)
+pub enum StemDirection {
+    Up
+    Down
+    Double
+    None
+}
+
+/// Returns the canonical MusicXML `<stem>` string.
+pub fn StemDirection.as_str(st: StemDirection) -> str {
+    match st {
+        .Up => "up",
+        .Down => "down",
+        .Double => "double",
+        .None => "none",
+    }
+}
+
+/// Returns the canonical numeric code (`1..=4`) for a [[StemDirection]].
+pub fn StemDirection.to_code(st: StemDirection) -> u8 {
+    match st {
+        .Up => 1u8,
+        .Down => 2u8,
+        .Double => 3u8,
+        .None => 4u8,
+    }
+}
+
+/// Parses a MusicXML `<stem>` value from raw bytes.
+pub fn StemDirection.from_bytes(b: [u8]) -> Option<StemDirection> {
+    let n: u64 = b.len()
+    if n == 2u64 && std.bytes.eq(b, "up") { return .Some(.Up) }
+    if n == 4u64 {
+        if std.bytes.eq(b, "down") { return .Some(.Down) }
+        if std.bytes.eq(b, "none") { return .Some(.None) }
+    }
+    if n == 6u64 && std.bytes.eq(b, "double") { return .Some(.Double) }
+    .None
+}
+
+/// Barline visual style per W3C MusicXML 4.0.
+@derive(Copy, Eq, Show)
+pub enum BarStyle {
+    Regular
+    Dotted
+    Dashed
+    Heavy
+    LightLight
+    LightHeavy
+    HeavyLight
+    HeavyHeavy
+    Tick
+    Short
+    None
+}
+
+/// Returns the canonical MusicXML `<bar-style>` string.
+pub fn BarStyle.as_str(bs: BarStyle) -> str {
+    match bs {
+        .Regular => "regular",
+        .Dotted => "dotted",
+        .Dashed => "dashed",
+        .Heavy => "heavy",
+        .LightLight => "light-light",
+        .LightHeavy => "light-heavy",
+        .HeavyLight => "heavy-light",
+        .HeavyHeavy => "heavy-heavy",
+        .Tick => "tick",
+        .Short => "short",
+        .None => "none",
+    }
+}
+
+/// Returns the canonical numeric code (`1..=11`) for a [[BarStyle]].
+pub fn BarStyle.to_code(bs: BarStyle) -> u8 {
+    match bs {
+        .Regular => 1u8,
+        .Dotted => 2u8,
+        .Dashed => 3u8,
+        .Heavy => 4u8,
+        .LightLight => 5u8,
+        .LightHeavy => 6u8,
+        .HeavyLight => 7u8,
+        .HeavyHeavy => 8u8,
+        .Tick => 9u8,
+        .Short => 10u8,
+        .None => 11u8,
+    }
+}
+
+/// Parses a MusicXML `<bar-style>` value from raw bytes.
+pub fn BarStyle.from_bytes(b: [u8]) -> Option<BarStyle> {
+    let n: u64 = b.len()
+    if n == 11u64 {
+        if std.bytes.eq(b, "light-heavy") { return .Some(.LightHeavy) }
+        if std.bytes.eq(b, "light-light") { return .Some(.LightLight) }
+        if std.bytes.eq(b, "heavy-light") { return .Some(.HeavyLight) }
+        if std.bytes.eq(b, "heavy-heavy") { return .Some(.HeavyHeavy) }
+    } else if n == 7u64 && std.bytes.eq(b, "regular") {
+        return .Some(.Regular)
+    } else if n == 6u64 {
+        if std.bytes.eq(b, "dotted") { return .Some(.Dotted) }
+        if std.bytes.eq(b, "dashed") { return .Some(.Dashed) }
+    } else if n == 5u64 {
+        if std.bytes.eq(b, "heavy") { return .Some(.Heavy) }
+        if std.bytes.eq(b, "short") { return .Some(.Short) }
+    } else if n == 4u64 {
+        if std.bytes.eq(b, "tick") { return .Some(.Tick) }
+        if std.bytes.eq(b, "none") { return .Some(.None) }
+    }
+    .None
+}
+
+/// Horizontal placement of a `<barline>` element (`right`, `left`, `middle`).
+@derive(Copy, Eq, Show)
+pub enum BarlineLocation {
+    Right
+    Left
+    Middle
+}
+
+/// Returns the canonical MusicXML `location` attribute string.
+pub fn BarlineLocation.as_str(loc: BarlineLocation) -> str {
+    match loc {
+        .Right => "right",
+        .Left => "left",
+        .Middle => "middle",
+    }
+}
+
+/// Returns the canonical numeric code (`1..=3`) for a [[BarlineLocation]].
+pub fn BarlineLocation.to_code(loc: BarlineLocation) -> u8 {
+    match loc {
+        .Right => 1u8,
+        .Left => 2u8,
+        .Middle => 3u8,
+    }
+}
+
+/// Parses a `<barline location="...">` value from raw bytes.
+pub fn BarlineLocation.from_bytes(b: [u8]) -> Option<BarlineLocation> {
+    let n: u64 = b.len()
+    if n == 5u64 && std.bytes.eq(b, "right") { return .Some(.Right) }
+    if n == 4u64 && std.bytes.eq(b, "left") { return .Some(.Left) }
+    if n == 6u64 && std.bytes.eq(b, "middle") { return .Some(.Middle) }
+    .None
+}
+
+/// Repeat barline direction (`forward` or `backward`).
+@derive(Copy, Eq, Show)
+pub enum RepeatDirection {
+    Forward
+    Backward
+}
+
+/// Returns the canonical MusicXML `<repeat direction="...">` string.
+pub fn RepeatDirection.as_str(rd: RepeatDirection) -> str {
+    match rd {
+        .Forward => "forward",
+        .Backward => "backward",
+    }
+}
+
+/// Parses a `<repeat direction="...">` value from raw bytes.
+pub fn RepeatDirection.from_bytes(b: [u8]) -> Option<RepeatDirection> {
+    if std.bytes.eq(b, "forward") { return .Some(.Forward) }
+    if std.bytes.eq(b, "backward") { return .Some(.Backward) }
+    .None
+}
+
+/// Standard W3C MusicXML 4.0 `<dynamics>` markings (`pppppp`..`ffffff`, `fp`, `sfz`, etc.).
+@derive(Copy, Eq, Show)
+pub enum DynamicMark {
+    Pppppp
+    Ppppp
+    Pppp
+    Ppp
+    Pp
+    P
+    Mp
+    Mf
+    F
+    Ff
+    Fff
+    Ffff
+    Fffff
+    Ffffff
+    Fp
+    Sf
+    Sfp
+    Sfpp
+    Sfz
+    Sffz
+    Sfzp
+    Rf
+    Rfz
+    Fz
+    Pf
+    N
+    Other
+}
+
+/// Returns the canonical MusicXML tag name for a [[DynamicMark]].
+pub fn DynamicMark.as_str(d: DynamicMark) -> str {
+    match d {
+        .Pppppp => "pppppp",
+        .Ppppp => "ppppp",
+        .Pppp => "pppp",
+        .Ppp => "ppp",
+        .Pp => "pp",
+        .P => "p",
+        .Mp => "mp",
+        .Mf => "mf",
+        .F => "f",
+        .Ff => "ff",
+        .Fff => "fff",
+        .Ffff => "ffff",
+        .Fffff => "fffff",
+        .Ffffff => "ffffff",
+        .Fp => "fp",
+        .Sf => "sf",
+        .Sfp => "sfp",
+        .Sfpp => "sfpp",
+        .Sfz => "sfz",
+        .Sffz => "sffz",
+        .Sfzp => "sfzp",
+        .Rf => "rf",
+        .Rfz => "rfz",
+        .Fz => "fz",
+        .Pf => "pf",
+        .N => "n",
+        .Other => "other-dynamics",
+    }
+}
+
+/// Returns the canonical numeric code (`1..=27`) for a [[DynamicMark]].
+pub fn DynamicMark.to_code(d: DynamicMark) -> u8 {
+    match d {
+        .Pppppp => 1u8,
+        .Ppppp => 2u8,
+        .Pppp => 3u8,
+        .Ppp => 4u8,
+        .Pp => 5u8,
+        .P => 6u8,
+        .Mp => 7u8,
+        .Mf => 8u8,
+        .F => 9u8,
+        .Ff => 10u8,
+        .Fff => 11u8,
+        .Ffff => 12u8,
+        .Fffff => 13u8,
+        .Ffffff => 14u8,
+        .Fp => 15u8,
+        .Sf => 16u8,
+        .Sfp => 17u8,
+        .Sfpp => 18u8,
+        .Sfz => 19u8,
+        .Sffz => 20u8,
+        .Sfzp => 21u8,
+        .Rf => 22u8,
+        .Rfz => 23u8,
+        .Fz => 24u8,
+        .Pf => 25u8,
+        .N => 26u8,
+        .Other => 27u8,
+    }
+}
+
+/// Parses a `<dynamics>` child tag name (e.g. `"f"`, `"mf"`, `"pp"`, `"sfz"`) from raw bytes.
+pub fn DynamicMark.from_bytes(b: [u8]) -> Option<DynamicMark> {
+    let n: u64 = b.len()
+    if n == 1u64 {
+        match b[0u64] {
+            'p' => return .Some(.P),
+            'f' => return .Some(.F),
+            'n' => return .Some(.N),
+            _ => return .None,
+        }
+    } else if n == 2u64 {
+        if std.bytes.eq(b, "mf") { return .Some(.Mf) }
+        if std.bytes.eq(b, "mp") { return .Some(.Mp) }
+        if std.bytes.eq(b, "pp") { return .Some(.Pp) }
+        if std.bytes.eq(b, "ff") { return .Some(.Ff) }
+        if std.bytes.eq(b, "fp") { return .Some(.Fp) }
+        if std.bytes.eq(b, "sf") { return .Some(.Sf) }
+        if std.bytes.eq(b, "rf") { return .Some(.Rf) }
+        if std.bytes.eq(b, "fz") { return .Some(.Fz) }
+        if std.bytes.eq(b, "pf") { return .Some(.Pf) }
+    } else if n == 3u64 {
+        if std.bytes.eq(b, "ppp") { return .Some(.Ppp) }
+        if std.bytes.eq(b, "fff") { return .Some(.Fff) }
+        if std.bytes.eq(b, "sfz") { return .Some(.Sfz) }
+        if std.bytes.eq(b, "sfp") { return .Some(.Sfp) }
+        if std.bytes.eq(b, "rfz") { return .Some(.Rfz) }
+    } else if n == 4u64 {
+        if std.bytes.eq(b, "pppp") { return .Some(.Pppp) }
+        if std.bytes.eq(b, "ffff") { return .Some(.Ffff) }
+        if std.bytes.eq(b, "sfpp") { return .Some(.Sfpp) }
+        if std.bytes.eq(b, "sffz") { return .Some(.Sffz) }
+        if std.bytes.eq(b, "sfzp") { return .Some(.Sfzp) }
+    } else if n == 5u64 {
+        if std.bytes.eq(b, "ppppp") { return .Some(.Ppppp) }
+        if std.bytes.eq(b, "fffff") { return .Some(.Fffff) }
+    } else if n == 6u64 {
+        if std.bytes.eq(b, "pppppp") { return .Some(.Pppppp) }
+        if std.bytes.eq(b, "ffffff") { return .Some(.Ffffff) }
+    } else if n == 14u64 && std.bytes.eq(b, "other-dynamics") {
+        return .Some(.Other)
+    }
+    .None
+}
+
+/// Chord harmony kind (`<kind>` inside `<harmony>`).
+@derive(Copy, Eq, Show)
+pub enum HarmonyKind {
+    Major
+    Minor
+    Augmented
+    Diminished
+    Dominant
+    MajorSeventh
+    MinorSeventh
+    DiminishedSeventh
+    HalfDiminished
+    MajorSixth
+    MinorSixth
+    SuspendedSecond
+    SuspendedFourth
+    Power
+    None
+    Other
+}
+
+/// Returns the canonical MusicXML `<kind>` string.
+pub fn HarmonyKind.as_str(hk: HarmonyKind) -> str {
+    match hk {
+        .Major => "major",
+        .Minor => "minor",
+        .Augmented => "augmented",
+        .Diminished => "diminished",
+        .Dominant => "dominant",
+        .MajorSeventh => "major-seventh",
+        .MinorSeventh => "minor-seventh",
+        .DiminishedSeventh => "diminished-seventh",
+        .HalfDiminished => "half-diminished",
+        .MajorSixth => "major-sixth",
+        .MinorSixth => "minor-sixth",
+        .SuspendedSecond => "suspended-second",
+        .SuspendedFourth => "suspended-fourth",
+        .Power => "power",
+        .None => "none",
+        .Other => "other",
+    }
+}
+
+/// Returns the canonical numeric code (`1..=16`) for a [[HarmonyKind]].
+pub fn HarmonyKind.to_code(hk: HarmonyKind) -> u8 {
+    match hk {
+        .Major => 1u8,
+        .Minor => 2u8,
+        .Augmented => 3u8,
+        .Diminished => 4u8,
+        .Dominant => 5u8,
+        .MajorSeventh => 6u8,
+        .MinorSeventh => 7u8,
+        .DiminishedSeventh => 8u8,
+        .HalfDiminished => 9u8,
+        .MajorSixth => 10u8,
+        .MinorSixth => 11u8,
+        .SuspendedSecond => 12u8,
+        .SuspendedFourth => 13u8,
+        .Power => 14u8,
+        .None => 15u8,
+        .Other => 16u8,
+    }
+}
+
+/// Parses a MusicXML `<kind>` value from raw bytes.
+pub fn HarmonyKind.from_bytes(b: [u8]) -> Option<HarmonyKind> {
+    let n: u64 = b.len()
+    if n == 5u64 {
+        if std.bytes.eq(b, "major") { return .Some(.Major) }
+        if std.bytes.eq(b, "minor") { return .Some(.Minor) }
+        if std.bytes.eq(b, "power") { return .Some(.Power) }
+        if std.bytes.eq(b, "other") { return .Some(.Other) }
+    } else if n == 8u64 && std.bytes.eq(b, "dominant") {
+        return .Some(.Dominant)
+    } else if n == 9u64 && std.bytes.eq(b, "augmented") {
+        return .Some(.Augmented)
+    } else if n == 10u64 && std.bytes.eq(b, "diminished") {
+        return .Some(.Diminished)
+    } else if n == 13u64 {
+        if std.bytes.eq(b, "major-seventh") { return .Some(.MajorSeventh) }
+        if std.bytes.eq(b, "minor-seventh") { return .Some(.MinorSeventh) }
+    } else if n == 18u64 && std.bytes.eq(b, "diminished-seventh") {
+        return .Some(.DiminishedSeventh)
+    } else if n == 15u64 && std.bytes.eq(b, "half-diminished") {
+        return .Some(.HalfDiminished)
+    } else if n == 11u64 {
+        if std.bytes.eq(b, "major-sixth") { return .Some(.MajorSixth) }
+        if std.bytes.eq(b, "minor-sixth") { return .Some(.MinorSixth) }
+    } else if n == 16u64 {
+        if std.bytes.eq(b, "suspended-second") { return .Some(.SuspendedSecond) }
+        if std.bytes.eq(b, "suspended-fourth") { return .Some(.SuspendedFourth) }
+    } else if n == 4u64 && std.bytes.eq(b, "none") {
+        return .Some(.None)
+    }
+    if n > 0u64 {
+        return .Some(.Other)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. Score Header, Attributes & Measure Structures
+// ---------------------------------------------------------------------------
+
+/// A `<creator type="...">name</creator>` entry inside `<identification>`.
+@derive(Eq, Show)
+pub struct Creator {
+    pub role: Option<str> = .None
+    pub name: str
+}
+
+/// Score metadata from `<identification>` (creators/composers, rights, encoding).
+@derive(Eq, Show)
+pub struct Identification {
+    pub creators: Vec<Creator> = []
+    pub rights: Vec<str> = []
+    pub software: Vec<str> = []
+    pub encoding_date: Option<str> = .None
+}
+
+/// Creates an empty [[Identification]].
+pub fn Identification.new() -> Identification {
+    Identification {}
+}
+
+/// Returns `true` when all identification metadata lists and fields are empty.
+pub fn Identification.is_empty(id: Identification) -> bool {
+    id.creators.is_empty() && id.rights.is_empty() && id.software.is_empty() && id.encoding_date.is_none()
+}
+
+/// An entry in `<part-list>` (`<score-part id="...">`).
+@derive(Eq, Show)
+pub struct ScorePart {
+    pub id: str
+    pub part_name: str
+    pub part_abbreviation: Option<str> = .None
+    pub midi_instrument_id: Option<str> = .None
+    pub midi_channel: Option<u8> = .None
+    pub midi_program: Option<u8> = .None
+}
+
+/// Constructs a minimal [[ScorePart]].
+pub fn ScorePart.new(id: str, part_name: str) -> ScorePart {
+    ScorePart { id: id.clone(), part_name: part_name.clone() }
+}
+
+/// Key signature (`<key>`: circle of fifths `-7..=+7` and optional mode).
+@derive(Copy, Eq, Show)
+pub struct KeySignature {
+    pub fifths: i8 = 0i8
+    pub mode: Option<KeyMode> = .None
+}
+
+/// Time signature (`<time>`: `<beats>` and `<beat-type>`, supporting compound meters like `"3+2"`).
+@derive(Eq, Show)
+pub struct TimeSignature {
+    pub beats: str
+    pub beat_type: str
+}
+
+/// Constructs a simple integer [[TimeSignature]] (e.g. `4/4`, `3/4`, `6/8`).
+pub fn TimeSignature.new(beats: str, beat_type: str) -> TimeSignature {
+    TimeSignature { beats: beats.clone(), beat_type: beat_type.clone() }
+}
+
+/// Musical clef (`<clef number="...">`: sign, optional staff line, optional octave transposition).
+@derive(Copy, Eq, Show)
+pub struct Clef {
+    pub number: Option<u8> = .None
+    pub sign: ClefSign = .G
+    pub line: Option<i16> = .None
+    pub octave_change: Option<i8> = .None
+}
+
+/// Constructs a standard [[Clef]] with sign and staff line.
+pub fn Clef.new(sign: ClefSign, line: i16) -> Clef {
+    Clef { sign, line: .Some(line) }
+}
+
+/// Musical attributes change (`<attributes>`) within a measure.
+@derive(Eq, Show)
+pub struct MeasureAttributes {
+    pub divisions: Option<u32> = .None
+    pub keys: Vec<KeySignature> = []
+    pub times: Vec<TimeSignature> = []
+    pub staves: Option<u32> = .None
+    pub clefs: Vec<Clef> = []
+}
+
+/// Creates an empty [[MeasureAttributes]].
+pub fn MeasureAttributes.new() -> MeasureAttributes {
+    MeasureAttributes {}
+}
+
+/// Tuplet ratio (`<time-modification>`: `actual-notes` in the time of `normal-notes`).
+@derive(Copy, Eq, Show)
+pub struct TimeModification {
+    pub actual_notes: u32
+    pub normal_notes: u32
+}
+
+/// Vocal lyric attached to a note (`<lyric>`).
+@derive(Eq, Show)
+pub struct Lyric {
+    pub number: Option<str> = .None
+    pub syllabic: Option<str> = .None
+    pub text: str
+}
+
+/// A single `<note>` element (pitched note, chord tone, rest, grace note, or unpitched percussion).
+@derive(Eq, Show)
+pub struct Note {
+    pub is_rest: bool = false
+    pub is_chord: bool = false
+    pub is_grace: bool = false
+    pub is_unpitched: bool = false
+    pub pitch: Option<Pitch> = .None
+    pub duration: Option<u32> = .None
+    pub voice: Option<str> = .None
+    pub note_type: Option<NoteType> = .None
+    pub dots: u8 = 0u8
+    pub accidental: Option<Accidental> = .None
+    pub time_modification: Option<TimeModification> = .None
+    pub staff: Option<u8> = .None
+    pub stem: Option<StemDirection> = .None
+    pub tie_start: bool = false
+    pub tie_stop: bool = false
+    pub lyrics: Vec<Lyric> = []
+}
+
+/// Constructs a pitched [[Note]].
+pub fn Note.pitched(pitch: Pitch, duration: u32, note_type: NoteType) -> Note {
+    Note {
+        pitch: .Some(pitch),
+        duration: .Some(duration),
+        note_type: .Some(note_type),
+    }
+}
+
+/// Constructs a rest [[Note]].
+pub fn Note.rest(duration: u32, note_type: NoteType) -> Note {
+    Note {
+        is_rest: true,
+        duration: .Some(duration),
+        note_type: .Some(note_type),
+    }
+}
+
+/// Moves the musical cursor backward within a measure (`<backup>`), typically between voices or staves.
+@derive(Copy, Eq, Show)
+pub struct Backup {
+    pub duration: u32
+}
+
+/// Moves the musical cursor forward silently within a measure (`<forward>`).
+@derive(Eq, Show)
+pub struct Forward {
+    pub duration: u32
+    pub voice: Option<str> = .None
+    pub staff: Option<u8> = .None
+}
+
+/// Beat-based tempo marking (`<metronome>`: `<beat-unit>`, optional dots, `<per-minute>`).
+@derive(Eq, Show)
+pub struct Metronome {
+    pub beat_unit: NoteType
+    pub beat_unit_dots: u8 = 0u8
+    pub per_minute: str
+}
+
+/// Musical `<direction>` containing tempo (`<metronome>`), `<dynamics>`, and/or `<words>`.
+@derive(Eq, Show)
+pub struct Direction {
+    pub placement: Option<str> = .None
+    pub staff: Option<u8> = .None
+    pub metronome: Option<Metronome> = .None
+    pub dynamics: Vec<DynamicMark> = []
+    pub words: Vec<str> = []
+}
+
+/// Creates an empty [[Direction]].
+pub fn Direction.new() -> Direction {
+    Direction {}
+}
+
+/// Barline marker (`<barline location="...">`) with optional style and repeat.
+@derive(Copy, Eq, Show)
+pub struct Barline {
+    pub location: BarlineLocation = .Right
+    pub bar_style: Option<BarStyle> = .None
+    pub repeat: Option<RepeatDirection> = .None
+}
+
+/// Chord symbol (`<harmony>`: `<root>`, `<kind>`, optional `<bass>`).
+@derive(Copy, Eq, Show)
+pub struct Harmony {
+    pub root_step: Step
+    /// Root chromatic alteration in tenths of a semitone (`10` = sharp, `-10` = flat).
+    pub root_alter: i32 = 0i32
+    pub kind: HarmonyKind = .Major
+    pub bass_step: Option<Step> = .None
+    /// Bass chromatic alteration in tenths of a semitone.
+    pub bass_alter: i32 = 0i32
+}
+
+/// Ordered event inside a `<measure>` preserving exact MusicXML timeline order for lossless round-trip.
+@derive(Eq, Show)
+pub enum MeasureItem {
+    Attributes(MeasureAttributes)
+    Note(Note)
+    Backup(Backup)
+    Forward(Forward)
+    Direction(Direction)
+    Barline(Barline)
+    Harmony(Harmony)
+}
+
+/// A single `<measure number="...">` inside a partwise [[Part]].
+@derive(Eq, Show)
+pub struct Measure {
+    pub number: str
+    pub width: Option<str> = .None
+    pub items: Vec<MeasureItem> = []
+}
+
+/// Constructs an empty [[Measure]] with `number`.
+pub fn Measure.new(number: str) -> Measure {
+    Measure { number: number.clone() }
+}
+
+/// Appends a [[MeasureAttributes]] block to `m`.
+pub fn Measure.push_attributes(mut m: Measure, move attrs: MeasureAttributes) {
+    m.items.push(.Attributes(move attrs))
+}
+
+/// Appends a [[Note]] to `m`.
+pub fn Measure.push_note(mut m: Measure, move note: Note) {
+    m.items.push(.Note(move note))
+}
+
+/// Appends a [[Backup]] to `m`.
+pub fn Measure.push_backup(mut m: Measure, backup: Backup) {
+    m.items.push(.Backup(backup))
+}
+
+/// Appends a [[Forward]] to `m`.
+pub fn Measure.push_forward(mut m: Measure, move fwd: Forward) {
+    m.items.push(.Forward(move fwd))
+}
+
+/// Appends a [[Direction]] to `m`.
+pub fn Measure.push_direction(mut m: Measure, move dir: Direction) {
+    m.items.push(.Direction(move dir))
+}
+
+/// Appends a [[Barline]] to `m`.
+pub fn Measure.push_barline(mut m: Measure, barline: Barline) {
+    m.items.push(.Barline(barline))
+}
+
+/// Appends a [[Harmony]] to `m`.
+pub fn Measure.push_harmony(mut m: Measure, harmony: Harmony) {
+    m.items.push(.Harmony(harmony))
+}
+
+/// Counts all `<note>` items in `m`.
+pub fn Measure.note_count(m: Measure) -> u64 {
+    let count: u64 = 0u64
+    for item in m.items {
+        if item is .Note(_) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns clones of all [[Note]] elements in `m` in document order.
+pub fn Measure.notes(m: Measure) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for item in m.items {
+        match item {
+            .Note(n) => out.push(n.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns clones of all [[MeasureAttributes]] elements in `m`.
+pub fn Measure.attributes(m: Measure) -> Vec<MeasureAttributes> {
+    let out: Vec<MeasureAttributes> = []
+    for item in m.items {
+        match item {
+            .Attributes(a) => out.push(a.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns clones of all [[Direction]] elements in `m`.
+pub fn Measure.directions(m: Measure) -> Vec<Direction> {
+    let out: Vec<Direction> = []
+    for item in m.items {
+        match item {
+            .Direction(d) => out.push(d.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns all [[Barline]] elements in `m`.
+pub fn Measure.barlines(m: Measure) -> Vec<Barline> {
+    let out: Vec<Barline> = []
+    for item in m.items {
+        match item {
+            .Barline(b) => out.push(b),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns all [[Harmony]] elements in `m`.
+pub fn Measure.harmonies(m: Measure) -> Vec<Harmony> {
+    let out: Vec<Harmony> = []
+    for item in m.items {
+        match item {
+            .Harmony(h) => out.push(h),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A musical `<part id="...">` containing sequential [[Measure]]s.
+@derive(Eq, Show)
+pub struct Part {
+    pub id: str
+    pub measures: Vec<Measure> = []
+}
+
+/// Constructs an empty [[Part]] with `id`.
+pub fn Part.new(id: str) -> Part {
+    Part { id: id.clone() }
+}
+
+/// Appends a [[Measure]] to `p`.
+pub fn Part.push_measure(mut p: Part, move m: Measure) {
+    p.measures.push(move m)
+}
+
+/// Root W3C MusicXML 4.0 `<score-partwise>` document (parts containing measures).
+@derive(Eq, Show)
+pub struct ScorePartwise {
+    pub version: Option<str> = .Some("4.0")
+    pub work_title: Option<str> = .None
+    pub movement_title: Option<str> = .None
+    pub identification: Option<Identification> = .None
+    pub part_list: Vec<ScorePart> = []
+    pub parts: Vec<Part> = []
+}
+
+/// Constructs an empty MusicXML 4.0 [[ScorePartwise]].
+pub fn ScorePartwise.new() -> ScorePartwise {
+    ScorePartwise {}
+}
+
+/// Returns the total number of measures across all parts in `score`.
+pub fn ScorePartwise.measure_count(score: ScorePartwise) -> u64 {
+    let total: u64 = 0u64
+    for p in score.parts {
+        total += p.measures.len()
+    }
+    total
+}
+
+/// Returns the total number of notes across all parts and measures in `score`.
+pub fn ScorePartwise.note_count(score: ScorePartwise) -> u64 {
+    let total: u64 = 0u64
+    for p in score.parts {
+        for m in p.measures {
+            total += m.note_count()
+        }
+    }
+    total
+}
+
+/// A single `<part id="...">` slice inside a timewise measure.
+@derive(Eq, Show)
+pub struct TimewisePart {
+    pub id: str
+    pub items: Vec<MeasureItem> = []
+}
+
+/// A `<measure number="...">` inside a `<score-timewise>` document containing all parts for that bar.
+@derive(Eq, Show)
+pub struct TimewiseMeasure {
+    pub number: str
+    pub width: Option<str> = .None
+    pub parts: Vec<TimewisePart> = []
+}
+
+/// Root W3C MusicXML 4.0 `<score-timewise>` document (measures containing parts).
+@derive(Eq, Show)
+pub struct ScoreTimewise {
+    pub version: Option<str> = .Some("4.0")
+    pub work_title: Option<str> = .None
+    pub movement_title: Option<str> = .None
+    pub identification: Option<Identification> = .None
+    pub part_list: Vec<ScorePart> = []
+    pub measures: Vec<TimewiseMeasure> = []
+}
+
+/// Creates an empty MusicXML 4.0 [[ScoreTimewise]].
+pub fn ScoreTimewise.new() -> ScoreTimewise {
+    ScoreTimewise {}
+}
+
+/// Zero-allocation statistical summary produced by [[scan_score_summary]].
+@derive(Eq, Show)
+pub struct ScoreSummary {
+    pub is_timewise: bool = false
+    pub part_list_count: u64 = 0u64
+    pub part_count: u64 = 0u64
+    pub measure_count: u64 = 0u64
+    pub note_count: u64 = 0u64
+    pub pitched_note_count: u64 = 0u64
+    pub rest_count: u64 = 0u64
+    pub chord_note_count: u64 = 0u64
+    pub grace_note_count: u64 = 0u64
+    pub backup_count: u64 = 0u64
+    pub forward_count: u64 = 0u64
+    pub direction_count: u64 = 0u64
+    pub barline_count: u64 = 0u64
+    pub harmony_count: u64 = 0u64
+    pub total_duration: u64 = 0u64
+    /// Lowest MIDI pitch (`0..=127`) encountered, or `255` when no pitched note exists.
+    pub min_midi_note: u8 = 255u8
+    /// Highest MIDI pitch (`0..=127`) encountered, or `0` when no pitched note exists.
+    pub max_midi_note: u8 = 0u8
+}

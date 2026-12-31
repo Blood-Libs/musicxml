@@ -1,0 +1,64 @@
+/// Error types and defensive resource limits for `musicxml`.
+namespace musicxml
+
+/// Maximum XML nesting depth tracked by the fixed-stack zero-allocation [[MusicXmlStream]].
+pub const STREAM_MAX_DEPTH: u64 = 128u64
+
+/// Errors produced when parsing, validating, or streaming W3C MusicXML documents.
+@derive(Eq, Show)
+pub enum MusicXmlError {
+    /// Input byte slice is not valid UTF-8.
+    InvalidUtf8
+    /// Input XML contains a forbidden `<!ENTITY` declaration or internal DTD subset `[...]`
+    /// (rejected unconditionally to prevent XXE / billion-laughs attacks).
+    XmlEntityForbidden
+    /// XML syntax error at byte `offset`.
+    XmlMalformed { offset: u64 }
+    /// Unexpected end of XML input before closing tag, quote, or delimiter.
+    XmlUnexpectedEof
+    /// Closing XML tag did not match the currently open element at byte `offset`.
+    XmlTagMismatch { offset: u64 }
+    /// Invalid or unrecognized XML entity or numeric character reference at byte `offset`.
+    XmlInvalidEntity { offset: u64 }
+    /// Root element is missing or not `<score-partwise>` or `<score-timewise>`.
+    MissingScoreRoot
+    /// Required `<part-list>` element is missing from the score.
+    MissingPartList
+    /// Required attribute (e.g. `id` on `<score-part>`/`<part>` or `number` on `<measure>`) is missing.
+    MissingRequiredAttribute { attr: str, offset: u64 }
+    /// Required child element (e.g. `<step>`/`<octave>` inside `<pitch>`) is missing.
+    MissingRequiredElement { elem: str, offset: u64 }
+    /// Musical field value (e.g. `<step>`, `<octave>`, `<fifths>`, `<divisions>`, `<type>`, `<sign>`)
+    /// is outside the W3C MusicXML 4.0 valid domain.
+    InvalidMusicalValue { field: str, offset: u64 }
+    /// XML element nesting depth exceeded `limits.max_depth`.
+    DepthExceeded { depth: u64, limit: u64 }
+    /// Input size, part count, measure count, note count, or attribute count exceeded [[MusicXmlLimits]].
+    LimitExceeded { kind: str, actual: u64, limit: u64 }
+}
+
+/// Defensive resource limits enforced across both DOM parsing and zero-allocation streaming.
+@derive(Copy, Eq, Show)
+pub struct MusicXmlLimits {
+    /// Maximum MusicXML document size in bytes (default: 64 MiB).
+    pub max_input_bytes: u64 = 67_108_864u64
+    /// Maximum XML element nesting depth (default: 64; anti-DoS stack guard).
+    pub max_depth: u64 = 64u64
+    /// Maximum `<part>` elements per score (default: 1,024).
+    pub max_parts: u64 = 1_024u64
+    /// Maximum total `<measure>` elements across the score (default: 200,000).
+    pub max_measures: u64 = 200_000u64
+    /// Maximum total `<note>` elements across the score (default: 2,000,000).
+    pub max_notes: u64 = 2_000_000u64
+    /// Maximum attributes allowed on a single XML element tag (default: 64).
+    pub max_attrs_per_tag: u64 = 64u64
+    /// Whether to skip benign external `<!DOCTYPE score-partwise PUBLIC ...>` headers
+    /// without internal subsets (default: `true`, standard in MusicXML 1.0-4.0 files).
+    /// Internal DTD subsets (`[...]`) and `<!ENTITY` declarations are ALWAYS rejected.
+    pub allow_doctype_header: bool = true
+}
+
+/// Returns the default defensive [[MusicXmlLimits]].
+pub fn MusicXmlLimits.default() -> MusicXmlLimits {
+    MusicXmlLimits {}
+}
