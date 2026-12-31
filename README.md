@@ -1,7 +1,7 @@
 # `musicxml`
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/musicxml@v0.1.0 --name musicxml` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/musicxml@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure-Blood (`v0.0.26`) codec, streaming analyzer, and writer for **W3C MusicXML 4.0**
@@ -84,6 +84,27 @@ blood lint
 blood test --engine vm
 blood test --engine native
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `musicxml` 1.1.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`16639025536525997929`), ABBA interleaving, and `5×` liveness gates. Full harness and all 270 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 264-musicxml Benchmark Workload (W3C MusicXML 4.0 String Quartet Parser)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.345 ms/call | 1.802 ms/call | **Blood 5.23× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1860 KiB | 11596 KiB | -84% |
+| **Native ELF binary** (stripped release) | 222.0 KiB | 1998.4 KiB | -89% |
+| **Release build time** (cold) | 3.1s | 27.9s | 9.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.492 ms/call | 2.297 ms/call | **Blood 4.67× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 93.4 KiB / **27.9 KiB** | 1336.7 KiB / 398.5 KiB | -93% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 60.2 KiB / **24.2 KiB** | 913.6 KiB / 322.6 KiB | -92% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=59 executed=59 passed=59 failed=0 skipped=0 refused=0` (1.32s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 5.23× faster natively** (`0.345 ms` vs `1.802 ms`) and **Blood is 4.67× faster in WASM32** (-92% `Oz` gz), with `0 unsafe`, `caps: []`, -89% native ELF, and -84% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
