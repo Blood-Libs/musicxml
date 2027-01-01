@@ -1,0 +1,26 @@
+# musicxml (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep W3C MusicXML 4.0 musical notation codec: SIMD XML scanner, zero-alloc MusicXmlStream, partwise/timewise DOM & converter, MIDI/transposition helpers & canonical writer
+
+- Version: v0.1.0
+- Package name: musicxml
+- Install: `blood pkg add github:Blood-Libs/musicxml@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/musicxml
+- Docs: https://blood-libs.github.io/musicxml/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.345 ms vs Rust 1.802 ms (5.23x Rust/Blood)
+- WASM32: Blood 0.492 ms vs Rust 2.297 ms
+- Native ELF: Blood 222.0 KiB vs Rust 1998.4 KiB (-89%)
+- Peak RSS: Blood 1860 KiB vs Rust 11596 KiB (-84%)
+
+## Modules (5 source files, 7787 LOC, 43 pub fn)
+- `error.blood` (64 LOC, 0 pub fn, 3 pub types)
+- `parser.blood` (2367 LOC, 28 pub fn, 3 pub types)
+- `stream.blood` (1291 LOC, 2 pub fn, 4 pub types)
+- `types.blood` (1310 LOC, 0 pub fn, 36 pub types)
+- `writer.blood` (1010 LOC, 13 pub fn, 2 pub types)
