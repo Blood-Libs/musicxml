@@ -1,8 +1,18 @@
 # `musicxml`
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/musicxml@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/musicxml/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/musicxml/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/musicxml@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/musicxml/](https://blood-libs.github.io/musicxml/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Media, Audio & Layout
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.345 ms | 1.802 ms | **Blood 5.23× faster** |
+| WASM32 `Oz` gz | 24.2 KiB | 322.6 KiB | -92% |
+| Native ELF / RSS | 222.0 KiB / 1860 KiB | 1998.4 KiB / 11596 KiB | -89% ELF |
+| LLVM Tests | 59/59 passed (1.32s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure-Blood (`v0.0.26`) codec, streaming analyzer, and writer for **W3C MusicXML 4.0**
 (`score-partwise` and `score-timewise`) digital sheet music interchange.
